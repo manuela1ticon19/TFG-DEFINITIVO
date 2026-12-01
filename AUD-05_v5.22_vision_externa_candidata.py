@@ -15,6 +15,35 @@ auditoría estática e integración:
 - Control defensivo de excepciones en llamadas a OpenCV (cvtColor, detectMarkers, solvePnP).
 - Sincronización coherente de estado, velocidad segura y órdenes tras fallo o emergencia.
 - Validación formal de dimensiones y tipos antes de estimación de pose.
+
+Revisión Fase 1 (2026-11-26): estados, intervención del piloto, disponibilidad y recuperación.
+Mismos cuatro estados; sin autorizaciones ni interruptores nuevos.
+- GUIDED -> ALT_HOLD/STABILIZE (SWC) es intervención voluntaria: retira el control sin
+  enclavar y, en modo piloto, libera una emergencia que no sea de transporte. El control
+  solo vuelve con una nueva selección de GUIDED y todas las condiciones de disponibilidad.
+  La salida de GUIDED a otro modo (LAND, RTL, desconocido) sigue enclavando, con causa.
+- Los cambios de modo ya no reinician la validación visual (cortaban la publicación y
+  acababan en fallo de transporte al entrar en GUIDED o al salir en VALIDACION).
+- evaluar_disponibilidad_control(): GUIDED, selección observada en la sesión, armado,
+  system_status ACTIVE, configuración EKF/heartbeat/ekf_ok/posición y 10 poses. Se
+  evalúa en cada ciclo y su pérdida en CONTROL_ACTIVO enclava; recuperarla no reanuda.
+- En EMERGENCIA sin fallo de transporte se sigue procesando y publicando visión validada
+  (navegación externa), nunca control.
+- Un hueco de publicación reinicia el historial en vez de enclavar transporte.
+- Tras un fallo de publicación se intenta la orden cero (antes se bloqueaba).
+- Causa de emergencia conservada y registrada; 'r' sin enclavamiento no altera el estado;
+  disponibilidad por defecto cerrada; primer ciclo sin medida de pausa; cero de cierre
+  solo si el programa envió órdenes en la sesión.
+Verificado solo con pruebas de software (--test) y main() con vehículo y cámara
+simulados. No validado para vuelo; requiere SITL y banco sin hélices.
+
+Revisión 2026-11-26 (b):
+- R-01: máscara de la consigna 3559 -> 3527 (Vz activa a 0). Verificar en SITL con
+  herramientas/sitl_consigna_aud05.py antes de cualquier prueba con el dron.
+- actualizar_seleccion_guided(): la selección de GUIDED solo cuenta armado y se pierde al
+  desarmar (rearmar en GUIDED, o 'r' en tierra, no reanudan sin nueva selección).
+- El programa no ordena cambios de modo (sin LAND/RTL automáticos; VehicleMode retirado).
+- AUD05_CONEXION permite conectar al SITL; por defecto udpin:0.0.0.0:14550.
 """
 
 # --- PARCHE DE COMPATIBILIDAD PARA PYTHON 3.10+ (DRONEKIT) ---
@@ -33,7 +62,7 @@ import numpy as np
 
 # Importación defensiva de librerías de vuelo (permite ejecutar --test sin hardware ni enlace)
 try:
-    from dronekit import connect, VehicleMode
+    from dronekit import connect  # El programa nunca cambia de modo (ni LAND ni RTL).
     from pymavlink import mavutil
     DRONEKIT_DISPONIBLE = True
 except ImportError:
@@ -89,10 +118,21 @@ MAX_DT_VALIDACION_S = 0.25         # Intervalo máximo admisible entre frames en
 EPSILON_TIEMPO_S = 1e-6            # Tolerancia numérica IEEE 754
 MAX_DT_CICLO_S = TIMEOUT_EMERGENCIA_S  # Pausa de ciclo inadmisible: enclavar emergencia
 
-# MAVLink SET_POSITION_TARGET_LOCAL_NED_TYPEMASK para controlar SOLO Vx/Vy.
-# Ignora posición (bits 0-2), Vz (bit 5), aceleración XYZ (bits 6-8),
-# yaw (bit 10) y yaw-rate (bit 11). FORCE_SET (bit 9) queda desactivado.
-MAVLINK_TYPE_MASK_VELOCIDAD_XY = 0b0000110111100111
+# Modos que el piloto selecciona con SWC (CH5: arriba STABILIZE, centro ALT_HOLD,
+# abajo GUIDED). Pasar a uno de ellos es intervención voluntaria, no avería: retira
+# el control externo sin enclavar. Los failsafes del .param de referencia llevan a
+# otros modos (LAND/RTL), que siguen tratándose como incidencia.
+MODOS_PILOTO = ("ALT_HOLD", "STABILIZE")
+MODOS_NO_CONOCIDOS = (None, "", "DESCONOCIDO", "UNKNOWN")
+
+# MAVLink SET_POSITION_TARGET_LOCAL_NED type_mask: consigna de VELOCIDAD (Vx, Vy, Vz).
+# Ignora posición (bits 0-2), aceleración (bits 6-8), yaw (bit 10) y yaw-rate (bit 11);
+# FORCE_SET (bit 9) desactivado. Vz NO se ignora: se ordena Vz = 0.
+# ArduCopter 4.5.7 trata la velocidad como ignorada si CUALQUIERA de los bits 3-5 está
+# activo; la máscara anterior (3559, Vz ignorada) llevaba a "input is not valid so stop"
+# y la consigna no actuaba (R-01). 3527 equivale a la 4039 usada en el SITL del TFG
+# anterior sin el bit FORCE_SET. Pendiente de verificar en SITL con este programa.
+MAVLINK_TYPE_MASK_VELOCIDAD = 0b0000110111000111
 MAVLINK_FRAME_VELOCIDAD = "MAV_FRAME_BODY_OFFSET_NED"
 
 # Geometría y frecuencia de la visión externa. El rumbo y los offsets se leen del entorno.
@@ -235,6 +275,8 @@ class FSM_Seguridad:
         self.tiempo_ciego = 0.0
         self.en_emergencia_latched = False
         self.en_fallo_transporte_latched = False  # Enclavamiento crítico de bus MAVLink
+        self.causa_emergencia = None   # Causa conservada mientras dure el enclavamiento
+        self.ultimo_evento = None      # Evento de modo del último paso (registro)
 
     @property
     def referencia_visual_validada(self):
@@ -266,6 +308,10 @@ class FSM_Seguridad:
         # Rechazar valores truthy no booleanos (p. ej. 1, objetos o strings).
         if not all(valor is True for valor in condiciones):
             return False
+        # Sin enclavamiento no hay nada que liberar: 'r' no debe reiniciar
+        # VALIDACION ni CONTROL_ACTIVO (dejaba el publicador desincronizado).
+        if not self.en_emergencia_latched:
+            return False
         # Un fallo del transporte invalida la confianza en el canal de mando.
         # No se permite borrar ese enclavamiento desde el mismo proceso con
         # simples booleanos: requiere cerrar el proceso, reconectar y verificar
@@ -274,23 +320,74 @@ class FSM_Seguridad:
             return False
         self.en_fallo_transporte_latched = False
         self.en_emergencia_latched = False
+        self.causa_emergencia = None
         self.estado = EstadoVuelo.BUSQUEDA
         self.frames_consecutivos = 0
         self.ultimo_tiempo_visto = None
         self.tiempo_ciego = 0.0
         return True
 
-    def forzar_emergencia(self, transporte_roto=False):
+    def ceder_al_piloto(self):
+        """
+        Intervención voluntaria del piloto (modo de MODOS_PILOTO): retira el control
+        externo sin tratarlo como avería y libera un enclavamiento de emergencia que
+        no sea de transporte. No reanuda nada: el control solo puede volver tras una
+        nueva selección de GUIDED y con todas las condiciones de disponibilidad.
+        La validación visual en curso se conserva (es independiente del modo).
+        Devuelve la causa liberada, o None si no había nada que ceder.
+        """
+        if self.en_fallo_transporte_latched:
+            return None
+        if not self.en_emergencia_latched and self.estado != EstadoVuelo.CONTROL_ACTIVO:
+            return None
+        causa_previa = self.causa_emergencia if self.en_emergencia_latched else "CONTROL_ACTIVO"
+        self.en_emergencia_latched = False
+        self.causa_emergencia = None
+        self.estado = (
+            EstadoVuelo.VALIDACION if self.frames_consecutivos > 0 else EstadoVuelo.BUSQUEDA
+        )
+        return causa_previa or "SIN_CAUSA_REGISTRADA"
+
+    def forzar_emergencia(self, transporte_roto=False, causa=None):
         self.estado = EstadoVuelo.EMERGENCIA
         self.frames_consecutivos = 0
+        transporte_previo = self.en_fallo_transporte_latched
+        if not self.en_emergencia_latched or self.causa_emergencia is None:
+            self.causa_emergencia = causa or "NO_ESPECIFICADA"
+        elif transporte_roto and not transporte_previo and causa:
+            self.causa_emergencia = f"{self.causa_emergencia}; {causa}"
         self.en_emergencia_latched = True
         if transporte_roto:
             self.en_fallo_transporte_latched = True
         return self.estado
 
-    def actualizar(self, vision_valida, tiempo_actual=None, navegacion_ekf_valida=True):
-        if self.en_fallo_transporte_latched or self.en_emergencia_latched:
+    def _enclavar_desde_control(self, causa, dt_previo):
+        self.forzar_emergencia(transporte_roto=False, causa=causa)
+        self.tiempo_ciego = dt_previo
+        return self.estado
+
+    def _contar_medida(self, vision_valida, tiempo_actual, dt_previo):
+        """Cuenta medidas válidas consecutivas (misma regla de huecos que VALIDACION)."""
+        if vision_valida:
+            self.ultimo_tiempo_visto = tiempo_actual
+            self.tiempo_ciego = 0.0
+            if self.frames_consecutivos == 0 or dt_previo > self.max_dt_val_s + EPSILON_TIEMPO_S:
+                self.frames_consecutivos = 1
+            else:
+                self.frames_consecutivos = min(self.frames_req, self.frames_consecutivos + 1)
+        else:
+            self.frames_consecutivos = 0
+            self.tiempo_ciego = dt_previo if self.ultimo_tiempo_visto is not None else 0.0
+
+    def actualizar(self, vision_valida, tiempo_actual=None, navegacion_ekf_valida=False):
+        """
+        navegacion_ekf_valida representa la disponibilidad completa del sistema
+        (modo, selección, armado, estado, EKF, enlace y poses publicadas). Por defecto
+        es False: una llamada que no la proporcione no puede iniciar ni mantener control.
+        """
+        if self.en_fallo_transporte_latched:
             self.estado = EstadoVuelo.EMERGENCIA
+            self.frames_consecutivos = 0
             return self.estado
 
         if tiempo_actual is None:
@@ -302,25 +399,29 @@ class FSM_Seguridad:
             else 0.0
         )
 
+        if self.en_emergencia_latched:
+            # Enclavado: no hay control, pero se sigue contando la visión válida para
+            # poder publicar navegación externa al EKF (la emergencia no debe retirar
+            # la fuente de posición de la que depende mantener la consigna cero).
+            self.estado = EstadoVuelo.EMERGENCIA
+            self._contar_medida(vision_valida, tiempo_actual, dt_previo)
+            return self.estado
+
         if (
             self.estado == EstadoVuelo.CONTROL_ACTIVO
             and self.ultimo_tiempo_visto is not None
             and dt_previo + EPSILON_TIEMPO_S >= self.timeout_s
         ):
             # Watchdog de ciclo: una pausa larga es fallo aunque el frame nuevo sea válido.
-            self.estado = EstadoVuelo.EMERGENCIA
-            self.frames_consecutivos = 0
-            self.tiempo_ciego = dt_previo
-            self.en_emergencia_latched = True
-            return self.estado
+            return self._enclavar_desde_control(f"WATCHDOG_FSM ({dt_previo:.3f}s)", dt_previo)
 
         if self.estado == EstadoVuelo.CONTROL_ACTIVO and not vision_valida:
             # Pérdida de visión durante control activo: no seguir actuando con una pose antigua.
-            self.estado = EstadoVuelo.EMERGENCIA
-            self.frames_consecutivos = 0
-            self.tiempo_ciego = dt_previo
-            self.en_emergencia_latched = True
-            return self.estado
+            return self._enclavar_desde_control("PERDIDA_VISION_EN_CONTROL", dt_previo)
+
+        if self.estado == EstadoVuelo.CONTROL_ACTIVO and navegacion_ekf_valida is not True:
+            # La disponibilidad se vigila durante todo el control, no solo al entrar.
+            return self._enclavar_desde_control("DISPONIBILIDAD_PERDIDA_EN_CONTROL", dt_previo)
 
         if vision_valida:
             self.ultimo_tiempo_visto = tiempo_actual
@@ -396,7 +497,8 @@ class ValidadorVisual:
         if not (self.z_min <= z_val <= self.z_max):
             return False, f"Rechazo Dimensional: {z_val:.1f}cm"
 
-        if estado_vuelo in [EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO] and z_ant_val is not None:
+        if (estado_vuelo in [EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO, EstadoVuelo.EMERGENCIA]
+                and z_ant_val is not None):
             salto_espacial = abs(z_val - z_ant_val)
             if salto_espacial > self.salto_max:
                 return False, f"Rechazo Cinemático: Salto de {salto_espacial:.1f}cm"
@@ -497,7 +599,7 @@ def enviar_velocidad_mavlink(vehiculo, vel_x, vel_y, vel_z):
         raise RuntimeError(f"Marco MAVLink no disponible: {MAVLINK_FRAME_VELOCIDAD}")
     msg = vehiculo.message_factory.set_position_target_local_ned_encode(
         0, 0, 0, frame_mavlink,
-        MAVLINK_TYPE_MASK_VELOCIDAD_XY, 0, 0, 0, vel_x, vel_y, vel_z, 0, 0, 0, 0, 0)
+        MAVLINK_TYPE_MASK_VELOCIDAD, 0, 0, 0, vel_x, vel_y, vel_z, 0, 0, 0, 0, 0)
     vehiculo.send_mavlink(msg)
     vehiculo.flush()
 
@@ -807,6 +909,57 @@ def verificar_configuracion_ekf_externa(vehiculo, exigir_confirmacion=True):
         return False, f"ERROR_COMPROBACION_EKF:{type(exc).__name__}:{exc}"
 
 
+def actualizar_seleccion_guided(seleccion_previa, modo_anterior, modo_actual, armado):
+    """
+    Intención del piloto de iniciar el automático: paso a GUIDED observado en esta sesión,
+    con el vehículo armado. Se pierde al salir de GUIDED o al desarmar, de modo que ni un
+    GUIDED ya activo al arrancar, ni un rearme en tierra, ni volver a armar sin cambiar de
+    modo reanudan el control sin una nueva selección.
+    """
+    if modo_actual != "GUIDED" or armado is not True:
+        return False
+    if modo_anterior != "GUIDED" and modo_anterior not in MODOS_NO_CONOCIDOS:
+        return True
+    return seleccion_previa is True
+
+
+def evaluar_disponibilidad_control(vehiculo, modo_pixhawk, seleccion_guided_observada,
+                                   poses_publicadas, exigir_confirmacion=True):
+    """
+    Condiciones técnicas para iniciar y para mantener CONTROL_ACTIVO; se evalúa en cada
+    ciclo. Disponibilidad no es garantía de seguridad: solo resume lo que el programa
+    puede comprobar (datos en caché de DroneKit, sin acuse ni prueba de fusión real).
+    Devuelve (disponible: bool, motivo: str).
+    """
+    if modo_pixhawk != "GUIDED":
+        return False, "MODO_NO_GUIDED"
+    if vehiculo is None:
+        return False, "VEHICULO_AUSENTE"
+    try:
+        if getattr(vehiculo, "armed", None) is not True:
+            return False, "VEHICULO_NO_ARMADO"
+        estado_sistema = getattr(getattr(vehiculo, "system_status", None), "state", None)
+        if estado_sistema != "ACTIVE":
+            # ArduCopter informa CRITICAL/EMERGENCY con failsafes activos (verificar en SITL).
+            return False, f"ESTADO_SISTEMA_{estado_sistema}"
+    except Exception as exc:
+        return False, f"ERROR_LECTURA_ESTADO:{type(exc).__name__}"
+    if seleccion_guided_observada is not True:
+        # La intención es la selección de GUIDED por el piloto (armado); un GUIDED ya
+        # activo al arrancar, o mantenido tras desarmar, no se ha observado como selección.
+        return False, "SELECCION_GUIDED_NO_OBSERVADA_EN_ESTA_SESION"
+    ok_ekf, motivo_ekf = verificar_configuracion_ekf_externa(vehiculo, exigir_confirmacion=exigir_confirmacion)
+    if not ok_ekf:
+        return False, motivo_ekf
+    try:
+        n_poses = int(poses_publicadas)
+    except (TypeError, ValueError):
+        return False, "POSES_PUBLICADAS_INVALIDAS"
+    if n_poses < FRAMES_VALIDACION_REQ:
+        return False, f"POSES_VISION_INSUFICIENTES ({n_poses}/{FRAMES_VALIDACION_REQ})"
+    return True, "DISPONIBLE"
+
+
 class PublicadorVisionMavlink:
     """Publica VISION_POSITION_ESTIMATE y velocidad derivada, separado del control de movimiento."""
     def __init__(self, frecuencia_max_hz=FRECUENCIA_VISION_OBJETIVO_HZ):
@@ -824,11 +977,16 @@ class PublicadorVisionMavlink:
         requerido = ("x_ned_m", "y_ned_m", "z_ned_m", "roll_rad", "pitch_rad", "yaw_rad")
         valores = [validar_escalar_real_finito(pose[k], k) for k in requerido]
         ahora = time.monotonic() if t_monotonic is None else validar_escalar_real_finito(t_monotonic, "t_monotonic")
+        reinicio_por_hueco = False
         if self.ultimo_envio is not None:
             dt_envio = ahora - self.ultimo_envio
             if dt_envio > TIMEOUT_POSE_EXTERNA_S:
-                raise RuntimeError(f"FRECUENCIA_VISION_INSUFICIENTE ({dt_envio:.3f}s > {TIMEOUT_POSE_EXTERNA_S:.3f}s)")
-            if dt_envio < 1.0 / self.frecuencia_max_hz:
+                # Un hueco de cadencia es una interrupción de la fuente visual, no un fallo
+                # del enlace: se reinicia el historial (sin velocidad a través del hueco y
+                # con el recuento de poses a cero, que retira la disponibilidad del control).
+                self.invalidar_historial()
+                reinicio_por_hueco = True
+            elif dt_envio < 1.0 / self.frecuencia_max_hz:
                 return False, "LIMITADO_FRECUENCIA"
         usec = int(time.time_ns() // 1000)  # timestamp absoluto permitido por MAVLink; mantener sincronía del PC.
         x, y, z, roll, pitch, yaw = valores
@@ -864,6 +1022,8 @@ class PublicadorVisionMavlink:
         self.ultimo_t = ahora
         self.ultimo_envio = ahora
         self.poses_publicadas += 1
+        if reinicio_por_hueco:
+            return True, "POSE_PUBLICADA_TRAS_HUECO_HISTORIAL_REINICIADO"
         return True, "POSE_Y_VELOCIDAD_PUBLICADAS"
 
     def invalidar_historial(self):
@@ -882,26 +1042,34 @@ def hay_transicion_guided(modo_anterior, modo_pixhawk):
 
 def ejecutar_paso_logico(fsm, kalman, distancia_anterior, modo_anterior, modo_pixhawk,
                          aruco_valido_en_frame, z_cruda_medida, t_actual, calibracion_valida=True,
-                         dt_medidas=0.033, navegacion_ekf_valida=True):
+                         dt_medidas=0.033, navegacion_ekf_valida=False):
     estado_previo = fsm.estado
+    fsm.ultimo_evento = None
+    # El control exige GUIDED además de la disponibilidad calculada por el llamador.
+    disponible = (navegacion_ekf_valida is True) and modo_pixhawk == "GUIDED"
 
-    if modo_anterior == "GUIDED" and modo_pixhawk != "GUIDED" and fsm.estado == EstadoVuelo.CONTROL_ACTIVO:
-        # Cambio de modo durante control activo: se pierde la autoridad esperada; enclavar seguridad.
-        fsm.forzar_emergencia(transporte_roto=False)
+    if modo_pixhawk in MODOS_PILOTO:
+        # Intervención voluntaria del piloto: retira el control (CONTROL_ACTIVO ->
+        # VALIDACION) o libera una emergencia no de transporte. No es una avería.
+        causa_liberada = fsm.ceder_al_piloto()
+        if causa_liberada is not None:
+            fsm.ultimo_evento = f"INTERVENCION_PILOTO ({modo_pixhawk}); liberado: {causa_liberada}"
+    elif (modo_anterior == "GUIDED" and modo_pixhawk != "GUIDED"
+          and fsm.estado == EstadoVuelo.CONTROL_ACTIVO):
+        # Salida de GUIDED hacia un modo que no es de piloto (failsafe, GCS o desconocido):
+        # incidencia, se enclava.
+        fsm.forzar_emergencia(transporte_roto=False, causa=f"SALIDA_DE_GUIDED_A_{modo_pixhawk}")
         aruco_valido_en_frame = False
         z_cruda_medida = None
-    elif hay_transicion_guided(modo_anterior, modo_pixhawk):
-        fsm.reiniciar_a_busqueda()
-        distancia_anterior = None
-        if modo_pixhawk != "GUIDED":
-            aruco_valido_en_frame = False
-            z_cruda_medida = None
+    # Entrar en GUIDED, o salir de él fuera de CONTROL_ACTIVO, no reinicia la validación
+    # visual: la visión es independiente del modo y reiniciarla cortaba la publicación
+    # al EKF y acababa en fallo de transporte (R-02, R-44).
 
     if not calibracion_valida and fsm.estado == EstadoVuelo.CONTROL_ACTIVO:
-        fsm.forzar_emergencia(transporte_roto=False)
+        fsm.forzar_emergencia(transporte_roto=False, causa="CALIBRACION_O_FRAME_INVALIDOS")
         aruco_valido_en_frame = False
 
-    estado_actual = fsm.actualizar(aruco_valido_en_frame, t_actual, navegacion_ekf_valida=navegacion_ekf_valida)
+    estado_actual = fsm.actualizar(aruco_valido_en_frame, t_actual, navegacion_ekf_valida=disponible)
     velocidad_segura = 0.0
 
     if estado_actual == EstadoVuelo.BUSQUEDA:
@@ -932,8 +1100,18 @@ def ejecutar_paso_logico(fsm, kalman, distancia_anterior, modo_anterior, modo_pi
         velocidad_segura = max(min(velocidad_comandada, MAX_VELOCIDAD), -MAX_VELOCIDAD)
 
     elif estado_actual == EstadoVuelo.EMERGENCIA:
-        distancia_anterior = None
-        distancia_filtrada = kalman.X[0, 0]
+        # Sin control. Si la FSM ha contado la medida, se sigue la distancia para el
+        # filtro de saltos y para publicar navegación; nunca para ordenar movimiento.
+        if (aruco_valido_en_frame and z_cruda_medida is not None
+                and fsm.frames_consecutivos >= 1 and not fsm.en_fallo_transporte_latched):
+            if fsm.frames_consecutivos == 1:
+                distancia_filtrada = kalman.reiniciar(z_cruda_medida)
+            else:
+                distancia_filtrada = kalman.actualizar(z_cruda_medida, dt_medidas=dt_medidas)
+            distancia_anterior = z_cruda_medida
+        else:
+            distancia_anterior = None
+            distancia_filtrada = kalman.X[0, 0]
         velocidad_segura = 0.0
 
     control_autonomo_autorizado = (
@@ -979,7 +1157,7 @@ def ejecutar_ciclo_control_integrado(
     offset_camara_cuerpo_m=None,
     origen_ekf_en_pared_m=None,
     publicador_vision=None,
-    navegacion_ekf_valida=True,
+    navegacion_ekf_valida=False,
 ):
     """Procesa una iteración y registra por separado orden solicitada, parada y resultado de transporte."""
     estado_previo_ciclo = fsm.estado
@@ -997,13 +1175,13 @@ def ejecutar_ciclo_control_integrado(
 
     if not dt_valido:
         # Fail-closed: no conversión, detección, filtrado ni control normal.
-        fsm.forzar_emergencia(transporte_roto=False)
+        fsm.forzar_emergencia(transporte_roto=False, causa=motivo_rechazo)
         calibracion_valida = False
     elif dt_ciclo >= MAX_DT_CICLO_S:
-        fsm.forzar_emergencia(transporte_roto=False)
         motivo_rechazo = (
             f"PAUSA_CICLO_EXCESIVA ({dt_ciclo:.3f}s >= {MAX_DT_CICLO_S:.3f}s)"
         )
+        fsm.forzar_emergencia(transporte_roto=False, causa=motivo_rechazo)
         calibracion_valida = False
     else:
         calibracion_valida, motivo_cal_frame = validar_frame_y_calibracion(
@@ -1013,7 +1191,9 @@ def ejecutar_ciclo_control_integrado(
             motivo_rechazo = f"RECHAZO_CALIBRACION_OR_FRAME ({motivo_cal_frame})"
 
     gray = None
-    if frame is not None and calibracion_valida and not fsm.en_emergencia_latched:
+    # En EMERGENCIA sin fallo de transporte se sigue procesando la imagen: no para
+    # controlar, sino para seguir publicando navegación externa validada.
+    if frame is not None and calibracion_valida and not fsm.en_fallo_transporte_latched:
         try:
             if not hasattr(frame, "shape") or len(frame.shape) < 2:
                 motivo_rechazo = "FRAME_INVALIDO_SHAPE"
@@ -1091,27 +1271,39 @@ def ejecutar_ciclo_control_integrado(
 
     # Publicar visión externa solo tras 10 observaciones consecutivas válidas.
     # Es un canal separado del control de velocidad y no se publican poses inventadas.
+    # También en EMERGENCIA (sin fallo de transporte): la navegación no depende del control.
     estado_vision_tx = "NO_PUBLICADA"
-    if (publicador_vision is not None and aruco_valido and pose_externa_ned is not None
-            and fsm.frames_consecutivos >= FRAMES_VALIDACION_REQ
-            and fsm.estado in (EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO)):
+    publicacion_habilitada = (
+        aruco_valido and pose_externa_ned is not None
+        and fsm.frames_consecutivos >= FRAMES_VALIDACION_REQ
+        and not fsm.en_fallo_transporte_latched
+        and fsm.estado in (EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO, EstadoVuelo.EMERGENCIA)
+    )
+    if publicador_vision is not None and not publicacion_habilitada:
+        # Sin publicación en este ciclo: el historial se reinicia para que la reanudación
+        # no derive velocidad a través del hueco ni cuente poses antiguas.
+        publicador_vision.invalidar_historial()
+    if publicador_vision is not None and publicacion_habilitada:
         try:
             ok_vision, estado_vision_tx = publicador_vision.publicar(vehiculo_ref, pose_externa_ned, t_monotonic=t_actual)
             if not ok_vision and estado_vision_tx != "LIMITADO_FRECUENCIA":
                 raise RuntimeError(estado_vision_tx)
         except Exception as exc_vision:
-            fsm.forzar_emergencia(transporte_roto=True)
+            motivo_rechazo = f"FALLO_PUBLICACION_VISION ({type(exc_vision).__name__}: {exc_vision})"
+            fsm.forzar_emergencia(transporte_roto=True, causa=motivo_rechazo)
             estado_actual = EstadoVuelo.EMERGENCIA
             vel_seg = 0.0
             orden_mav_solicitada = 0.0 if modo_pixhawk == "GUIDED" else None
-            motivo_rechazo = f"FALLO_PUBLICACION_VISION ({type(exc_vision).__name__}: {exc_vision})"
             trans_str = f"{estado_previo_ciclo.name}->{EstadoVuelo.EMERGENCIA.name}"
             if publicador_vision is not None:
                 publicador_vision.invalidar_historial()
 
     fallo_transporte_previo = fsm.en_fallo_transporte_latched
-    if fallo_transporte_previo and orden_mav_solicitada is not None:
+    orden_no_nula = orden_mav_solicitada is not None and abs(float(orden_mav_solicitada)) > 1e-12
+    if fallo_transporte_previo and orden_no_nula:
         # Barrera independiente de la FSM: no emitir movimiento tras fallo enclavado.
+        # La orden cero sí se intenta (antes también se bloqueaba y la última consigna
+        # no nula quedaba vigente hasta GUID_TIMEOUT).
         ok_envio, estado_trans = False, "BLOQUEADO_POR_ENCLAVAMIENTO_PREVIO"
     else:
         ok_envio, estado_trans = despachar_orden_mavlink(
@@ -1121,9 +1313,9 @@ def ejecutar_ciclo_control_integrado(
     estado_compensacion = "NO_REQUERIDA"
     orden_mav_efectiva = orden_mav_solicitada
 
-    if orden_mav_solicitada is not None and (not ok_envio or fallo_transporte_previo):
-        if not ok_envio and not fallo_transporte_previo:
-            fsm.forzar_emergencia(transporte_roto=True)
+    if orden_mav_solicitada is not None and not ok_envio:
+        if not fallo_transporte_previo:
+            fsm.forzar_emergencia(transporte_roto=True, causa=f"FALLO_ENVIO_ORDEN ({estado_trans})")
             if modo_pixhawk == "GUIDED":
                 ok_compensacion, estado_compensacion = despachar_orden_mavlink(
                     transmisor_mavlink, vehiculo_ref, 0.0, fsm=fsm
@@ -1144,6 +1336,8 @@ def ejecutar_ciclo_control_integrado(
 
     if not ok_envio and orden_mav_solicitada is not None and not fallo_transporte_previo:
         resultado_transporte = "ERROR_TRANSPORTE_ACTUAL"
+    elif ok_envio and fsm.en_fallo_transporte_latched:
+        resultado_transporte = "CERO_ENVIADO_CON_TRANSPORTE_ENCLAVADO"
     elif fallo_transporte_previo or fsm.en_fallo_transporte_latched:
         resultado_transporte = "BLOQUEADO_POR_FALLO_PREVIO"
     elif ok_envio:
@@ -1156,7 +1350,8 @@ def ejecutar_ciclo_control_integrado(
         vel_seg = 0.0
         if modo_pixhawk == "GUIDED":
             orden_mav_efectiva = 0.0
-        dist_ant_out = None
+        if fsm.en_fallo_transporte_latched:
+            dist_ant_out = None
         trans_str = (
             f"{estado_previo_ciclo.name}->{EstadoVuelo.EMERGENCIA.name}"
             if estado_previo_ciclo != EstadoVuelo.EMERGENCIA else "-"
@@ -1179,6 +1374,8 @@ def ejecutar_ciclo_control_integrado(
         "pose_externa_ned": pose_externa_ned,
         "estado_vision_tx": estado_vision_tx,
         "transicion": trans_str,
+        "causa_emergencia": fsm.causa_emergencia,
+        "evento_modo": fsm.ultimo_evento,
     }
 
 
@@ -1206,19 +1403,16 @@ def ejecutar_pruebas_unitarias():
             FiltroKalmanCinematico(0.033, 0.1, 0.05, 8.0, 120.0)
         )
 
-    def paso_sim(fsm, val, kal, dist_ant, modo_ant, modo_pix, ret_cam, z_sim, ruido_px, t_now, cal_ok=True, dt_medidas=0.033):
+    def paso_sim(fsm, val, kal, dist_ant, modo_ant, modo_pix, ret_cam, z_sim, ruido_px, t_now, cal_ok=True, dt_medidas=0.033, nav=True):
         if not ret_cam:
-            est = fsm.forzar_emergencia(transporte_roto=False)
+            est = fsm.forzar_emergencia(transporte_roto=False, causa="FALLO_CAMARA")
             ord_m = 0.0 if modo_pix == "GUIDED" else None
             return est, None, kal.X[0, 0], 0.0, ord_m, "FALLO_CAMARA", modo_pix
         valido = False
         z_valida = None
         motivo = "ArUco NO detectado"
-        estado_efectivo = (
-            EstadoVuelo.BUSQUEDA
-            if hay_transicion_guided(modo_ant, modo_pix)
-            else fsm.estado
-        )
+        # Los cambios de modo ya no reinician la validación visual.
+        estado_efectivo = fsm.estado
         if z_sim is not None and cal_ok:
             rvec = np.zeros((3, 1), dtype=np.float32)
             tvec = np.array([[0.0], [0.0], [float(z_sim)]], dtype=np.float32)
@@ -1226,13 +1420,15 @@ def ejecutar_pruebas_unitarias():
             esq = pts.reshape(-1, 2).astype(np.float32)
             if ruido_px > 0.0:
                 esq[:, 0] += ruido_px
-            ref = dist_ant if estado_efectivo in [EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO] else None
+            ref = (dist_ant if estado_efectivo in [EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO,
+                                                    EstadoVuelo.EMERGENCIA] else None)
             ok, motivo = val.auditar(float(z_sim), ref, pts_3d, esq, rvec, tvec, mtx_t, dist_t, estado_efectivo)
             if ok:
                 valido = True
                 z_valida = float(z_sim)
         est, dist_ant, z_f, v_seg, ord_m, _ = ejecutar_paso_logico(
-            fsm, kal, dist_ant, modo_ant, modo_pix, valido, z_valida, t_now, calibracion_valida=cal_ok, dt_medidas=dt_medidas
+            fsm, kal, dist_ant, modo_ant, modo_pix, valido, z_valida, t_now, calibracion_valida=cal_ok,
+            dt_medidas=dt_medidas, navegacion_ekf_valida=nav
         )
         return est, dist_ant, z_f, v_seg, ord_m, motivo, modo_pix
 
@@ -1326,11 +1522,13 @@ def ejecutar_pruebas_unitarias():
     def ut_08():
         fsm, val, kal = nuevo_contexto()
         dist_ant, modo_ant, t = None, "ALT_HOLD", 0.0
-        for _ in range(10):
+        for _ in range(15):
             t += 0.033
             est, dist_ant, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t, dt_medidas=0.033)
-        assert est == EstadoVuelo.CONTROL_ACTIVO and v_s > 0.0 and ord_m is None, "UT-08"
-        return "UT-08 [Aislada]: Validación en ALT_HOLD separa velocidad calculada de orden MAVLink (None)"
+        # Aun con disponibilidad declarada, sin GUIDED no hay CONTROL_ACTIVO ni orden.
+        assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == FRAMES_VALIDACION_REQ, "UT-08a"
+        assert v_s == 0.0 and ord_m is None, "UT-08b"
+        return "UT-08 [Aislada]: En ALT_HOLD la validación se completa pero no se alcanza CONTROL_ACTIVO ni se ordena"
 
     def ut_09():
         fsm, val, kal = nuevo_contexto()
@@ -1439,16 +1637,17 @@ def ejecutar_pruebas_unitarias():
         
         t += 0.033
         est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t, dt_medidas=0.033)
-        assert est == EstadoVuelo.EMERGENCIA and fsm.en_emergencia_latched and ord_m is None, "UT-15d"
-        rearmado = fsm.rearmar_sistema_supervisado(
-            autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True,
-            modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True
-        )
-        assert rearmado
+        assert est == EstadoVuelo.VALIDACION and not fsm.en_emergencia_latched and ord_m is None, "UT-15d"
+        assert fsm.ultimo_evento and "INTERVENCION_PILOTO" in fsm.ultimo_evento, "UT-15d-evento"
+        for _ in range(5):
+            t += 0.033
+            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "STABILIZE", True, 100.0, 0.0, t, dt_medidas=0.033)
+            assert est == EstadoVuelo.VALIDACION and ord_m is None, "UT-15e"
+        # Nueva selección de GUIDED por el piloto con visión validada y disponibilidad: control.
         t += 0.033
         est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
-        assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 1 and ord_m is None, "UT-15e"
-        return "UT-15 [Aislada]: cambio de modo durante control enclava seguridad; rearme y revalidación requeridos"
+        assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m is not None and ord_m > 0.0, "UT-15f"
+        return "UT-15 [Aislada]: GUIDED->ALT_HOLD/STABILIZE retira el control sin emergencia; nueva selección de GUIDED lo reanuda"
 
     def ut_15f():
         """Integra visión sintética válida con fallo al enviar una orden no nula."""
@@ -1482,6 +1681,7 @@ def ejecutar_pruebas_unitarias():
             calibracion_autorizada_ok=True, distancia_anterior_in=100.0,
             dt_medidas_in=0.033, transmisor_mavlink=mock_transmisor_roto,
             vehiculo_ref=None, detector=DetectorSintetico(), id_objetivo=7,
+            navegacion_ekf_valida=True,
         )
         assert resultado["z_candidata"] is not None, "UT-15f-a: no se ejercitó la cadena visual"
         assert resultado["orden_mavlink_solicitada"] is not None
@@ -1503,18 +1703,49 @@ def ejecutar_pruebas_unitarias():
         )
     
     
-    def ut_mascara_mavlink_velocidad_xy():
-        mask = MAVLINK_TYPE_MASK_VELOCIDAD_XY
-        # Posición ignorada, Vz ignorada, aceleración ignorada, FORCE_SET apagado,
-        # yaw/yaw-rate ignorados; Vx/Vy quedan activos.
-        assert mask & 0b0000000000000111 == 0b0000000000000111
-        assert mask & (1 << 5)
-        assert mask & 0b0000000111000000 == 0b0000000111000000
-        assert (mask & (1 << 9)) == 0
-        assert mask & (1 << 10) and mask & (1 << 11)
-        assert (mask & ((1 << 3) | (1 << 4))) == 0
+    def interpretar_mascara_copter_457(mask):
+        """Modelo de GCS_MAVLINK_Copter::handle_message_set_position_target_local_ned (4.5.7):
+        cada grupo se considera ignorado si cualquiera de sus bits está activo."""
+        pos_ign = bool(mask & 0b000000111)
+        vel_ign = bool(mask & 0b000111000)
+        acc_ign = bool(mask & 0b111000000)
+        if not pos_ign and vel_ign and acc_ign:
+            return "POSICION"
+        if pos_ign and not vel_ign and acc_ign:
+            return "VELOCIDAD"
+        if pos_ign and not vel_ign and not acc_ign:
+            return "VELOCIDAD_ACELERACION"
+        if pos_ign and vel_ign and not acc_ign:
+            return "ACELERACION"
+        if not pos_ign and not vel_ign:
+            return "POSICION_VELOCIDAD_ACELERACION"
+        return "INVALIDA_PARADA"
+
+    def ut_mascara_mavlink_velocidad():
+        mask = MAVLINK_TYPE_MASK_VELOCIDAD
+        assert mask == 3527, mask
+        assert interpretar_mascara_copter_457(mask) == "VELOCIDAD"
+        assert interpretar_mascara_copter_457(0b0000110111100111) == "INVALIDA_PARADA", "máscara 3559 (R-01)"
+        assert interpretar_mascara_copter_457(0b0000111111000111) == "VELOCIDAD", "máscara 4039 del TFG anterior"
+        assert (mask & (1 << 9)) == 0, "FORCE_SET activo"
+        assert mask & (1 << 10) and mask & (1 << 11), "yaw/yaw-rate deben ignorarse"
         assert (mask & (1 << 12)) == 0
-        return "UT-MAVLink-mask: Vx/Vy activos, Vz/posiciones/aceleración/yaw ignorados y FORCE_SET apagado"
+        # La orden enviada lleva Vy = Vz = 0.
+        enviados = []
+        class FabricaMock:
+            def set_position_target_local_ned_encode(self, *args):
+                enviados.append(args)
+                return args
+        class VehMock:
+            message_factory = FabricaMock()
+            def send_mavlink(self, msg):
+                pass
+            def flush(self):
+                pass
+        if DRONEKIT_DISPONIBLE:
+            enviar_velocidad_mavlink(VehMock(), 0.2, 0.0, 0.0)
+            assert enviados[0][4] == 3527 and enviados[0][8:11] == (0.2, 0.0, 0.0), enviados
+        return "UT-MAVLink-mask: 3527 es consigna de velocidad válida en 4.5.7 (modelo de la fuente); 3559 no"
 
     def ut_cierre_recursos_excepciones():
         mensajes = []
@@ -1819,12 +2050,14 @@ def ejecutar_pruebas_unitarias():
             p2 = dict(p1); p2["x_ned_m"] = 1.04
             ok2, _ = pub.publicar(veh, p2, t_monotonic=1.04)
             assert ok2 and len(veh.mensajes) == 3 and veh.flushes == 2
-            try:
-                pub.publicar(veh, p2, t_monotonic=1.30)
-                raise AssertionError("Debía rechazar una cadencia externa demasiado lenta")
-            except RuntimeError as exc:
-                assert "FRECUENCIA_VISION_INSUFICIENTE" in str(exc)
-            return "UT-VISION-TX-MOCK: separa pose/velocidad, calcula velocidad entre poses y bloquea cadencia insuficiente"
+            assert pub.poses_publicadas == 2
+            # Hueco de cadencia: no es fallo de transporte; reinicia historial y no deriva
+            # velocidad a través del hueco.
+            ok3, estado3 = pub.publicar(veh, p2, t_monotonic=1.30)
+            assert ok3 and "HUECO" in estado3, estado3
+            assert len(veh.mensajes) == 4, "UT-VISION-TX-MOCK: se derivó velocidad a través del hueco"
+            assert pub.poses_publicadas == 1, "UT-VISION-TX-MOCK: el recuento de poses no se reinició"
+            return "UT-VISION-TX-MOCK: separa pose/velocidad; un hueco de cadencia reinicia el historial sin fallo de transporte"
         finally:
             DRONEKIT_DISPONIBLE = dronekit_original
             if mavutil_original is None:
@@ -1832,20 +2065,351 @@ def ejecutar_pruebas_unitarias():
             else:
                 mavutil = mavutil_original
 
+    # ------------------------------------------------------------------
+    # Pruebas de la Fase 1 (estados, intervención, disponibilidad, recuperación).
+    # Todas son de software con vehículo, cámara y enlace simulados.
+    # ------------------------------------------------------------------
+    def llevar_a_control(fsm, val, kal, t=0.0, z=100.0):
+        dist_ant, modo_ant = None, "GUIDED"
+        for _ in range(FRAMES_VALIDACION_REQ):
+            t += 0.033
+            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, z, 0.0, t)
+        assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m > 0.0, "setup CONTROL_ACTIVO"
+        return dist_ant, modo_ant, t
+
+    def ut_f1_salida_a_modo_no_piloto():
+        fsm, val, kal = nuevo_contexto()
+        dist_ant, modo_ant, t = llevar_a_control(fsm, val, kal)
+        t += 0.033
+        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "LAND", True, 100.0, 0.0, t)
+        assert est == EstadoVuelo.EMERGENCIA and fsm.en_emergencia_latched and ord_m is None, "F1-LAND-a"
+        assert fsm.causa_emergencia == "SALIDA_DE_GUIDED_A_LAND", fsm.causa_emergencia
+        # Volver a GUIDED sin pasar por el piloto no reanuda: solo ceros.
+        for _ in range(12):
+            t += 0.033
+            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t)
+            assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "F1-LAND-b"
+        assert fsm.causa_emergencia == "SALIDA_DE_GUIDED_A_LAND", "F1-LAND-c: causa no conservada"
+        assert fsm.frames_consecutivos == FRAMES_VALIDACION_REQ, "F1-LAND-d: visión no contada en EMERGENCIA"
+        # El piloto toma el mando (ALT_HOLD): se libera; la validación visual se conserva.
+        t += 0.033
+        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
+        assert est == EstadoVuelo.VALIDACION and not fsm.en_emergencia_latched and ord_m is None, "F1-LAND-e"
+        t += 0.033
+        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t)
+        assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m > 0.0, "F1-LAND-f"
+        # Un enclavamiento de transporte no lo libera el piloto.
+        fsm.forzar_emergencia(transporte_roto=True, causa="PRUEBA_TRANSPORTE")
+        t += 0.033
+        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
+        assert est == EstadoVuelo.EMERGENCIA and fsm.en_fallo_transporte_latched, "F1-LAND-g"
+        return "F1-MODO: salida a LAND/modo no piloto enclava con causa; solo el piloto (ALT_HOLD/STABILIZE) la libera; transporte no"
+
+    def ut_f1_disponibilidad_vigilada_en_control():
+        fsm, val, kal = nuevo_contexto()
+        dist_ant, modo_ant, t = llevar_a_control(fsm, val, kal)
+        t += 0.033
+        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, nav=False)
+        assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "F1-DISP-a"
+        assert fsm.causa_emergencia == "DISPONIBILIDAD_PERDIDA_EN_CONTROL", fsm.causa_emergencia
+        # Recuperar la disponibilidad no reanuda por sí solo.
+        for _ in range(15):
+            t += 0.033
+            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, nav=True)
+            assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "F1-DISP-b"
+        # Valor por defecto cerrado: sin disponibilidad explícita no se entra en control.
+        fsm2 = FSM_Seguridad()
+        for i in range(15):
+            est2 = fsm2.actualizar(True, 0.033 * (i + 1))
+        assert est2 == EstadoVuelo.VALIDACION, "F1-DISP-c"
+        return "F1-DISP: pérdida de disponibilidad en CONTROL_ACTIVO enclava; su recuperación no reanuda; por defecto cerrado"
+
+    def ut_f1_rearme_sin_emergencia():
+        fsm, val, kal = nuevo_contexto()
+        dist_ant, modo_ant, t = llevar_a_control(fsm, val, kal)
+        ok = fsm.rearmar_sistema_supervisado(autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True,
+                                             modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True)
+        assert ok is False and fsm.estado == EstadoVuelo.CONTROL_ACTIVO, "F1-R"
+        return "F1-REARME: 'r' sin emergencia enclavada no altera el estado"
+
+    def ut_f1_consigna_y_admision():
+        # Admisión 20-250 cm (límites inclusivos) y saturación de la consigna P.
+        val = ValidadorVisual()
+        for z, esperado in ((19.9, False), (20.0, True), (250.0, True), (250.1, False)):
+            rvec = np.zeros((3, 1), dtype=np.float32)
+            tvec = np.array([[0.0], [0.0], [z]], dtype=np.float32)
+            pts, _ = cv2.projectPoints(pts_3d, rvec, tvec, mtx_t, dist_t)
+            ok, mot = val.auditar(z, None, pts_3d, pts.reshape(-1, 2).astype(np.float32), rvec, tvec, mtx_t, dist_t, EstadoVuelo.BUSQUEDA)
+            assert ok is esperado, (z, mot)
+        for z, v_esp in ((120.0, 0.30), (100.0, 0.30), (95.0, 0.225), (80.0, 0.0), (65.0, -0.225), (60.0, -0.30)):
+            fsm, val2, kal = nuevo_contexto()
+            dist_ant, modo_ant, t = None, "GUIDED", 0.0
+            for _ in range(60):
+                t += 0.033
+                est, dist_ant, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, val2, kal, dist_ant, modo_ant, "GUIDED", True, z, 0.0, t)
+            assert est == EstadoVuelo.CONTROL_ACTIVO and abs(ord_m - v_esp) < 0.005, (z, ord_m)
+        return "F1-DIST: admisión 20-250 cm; consigna saturada a +/-0,30 m/s fuera de 60-100 cm"
+
+    # --- Ciclo integrado con publicador y enlace simulados ---
+    R_frontal, _ = cv2.Rodrigues(np.diag([1.0, -1.0, -1.0]))
+
+    class DetectorZ:
+        """Detector sintético: proyecta el marcador frontal a la distancia z (None = sin marcador)."""
+        def __init__(self):
+            self.z = 100.0
+        def detectMarkers(self, gray):
+            if self.z is None:
+                return [], None, []
+            pts, _ = cv2.projectPoints(pts_3d, R_frontal.astype(np.float32),
+                                       np.array([[0.0], [0.0], [self.z]], dtype=np.float32), mtx_t, dist_t)
+            return [pts.reshape(1, 4, 2).astype(np.float32)], np.array([[7]], dtype=np.int32), []
+
+    class VehiculoSim:
+        def __init__(self):
+            self.mensajes = 0
+            self.fallar_publicacion = False
+        def send_mavlink(self, msg):
+            if self.fallar_publicacion:
+                raise RuntimeError("enlace de visión simulado caído")
+            self.mensajes += 1
+        def flush(self):
+            pass
+
+    class EscenarioIntegrado:
+        """Reproduce el ciclo de main(): disponibilidad simplificada = GUIDED + selección + 10 poses."""
+        def __init__(self, modo_inicial):
+            self.fsm, self.val, self.kal = nuevo_contexto()
+            self.pub = PublicadorVisionMavlink()
+            self.veh = VehiculoSim()
+            self.det = DetectorZ()
+            self.tx = []
+            self.dist = None
+            self.modo_ant = modo_inicial
+            self.sel = False
+            self.t = 10.0
+        def transmisor(self, veh, vx, vy, vz):
+            self.tx.append(vx)
+        def paso(self, modo, dt=0.034):
+            self.t += dt
+            self.sel = actualizar_seleccion_guided(self.sel, self.modo_ant, modo, True)
+            disp = modo == "GUIDED" and self.sel and self.pub.poses_publicadas >= FRAMES_VALIDACION_REQ
+            r = ejecutar_ciclo_control_integrado(
+                fsm=self.fsm, kalman=self.kal, validador=self.val, mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA,
+                puntos_3d=pts_3d, frame=np.zeros((480, 640, 3), dtype=np.uint8), modo_pixhawk=modo,
+                modo_anterior=self.modo_ant, t_actual=self.t, calibracion_autorizada_ok=True,
+                distancia_anterior_in=self.dist, dt_medidas_in=dt, transmisor_mavlink=self.transmisor,
+                vehiculo_ref=self.veh, detector=self.det, id_objetivo=7, rumbo_normal_pared_deg=0.0,
+                offset_camara_cuerpo_m=[0.0, 0.0, 0.0], origen_ekf_en_pared_m=[0.0, 0.0, 0.0],
+                publicador_vision=self.pub, navegacion_ekf_valida=disp)
+            self.dist = r["distancia_anterior"]
+            if r["z_candidata"] is None:
+                self.pub.invalidar_historial()   # mismo tratamiento que main()
+            self.modo_ant = modo
+            return r
+
+    def con_mavlink_simulado(funcion):
+        global DRONEKIT_DISPONIBLE, mavutil
+        dronekit_original = DRONEKIT_DISPONIBLE
+        mavutil_original = globals().get("mavutil", None)
+        class Mensaje:
+            def __init__(self, *args):
+                self.args = args
+        class UtilMock:
+            class mavlink:
+                MAVLink_vision_position_estimate_message = Mensaje
+                MAVLink_vision_speed_estimate_message = Mensaje
+        try:
+            DRONEKIT_DISPONIBLE = True
+            mavutil = UtilMock()
+            return funcion()
+        finally:
+            DRONEKIT_DISPONIBLE = dronekit_original
+            if mavutil_original is None:
+                globals().pop("mavutil", None)
+            else:
+                mavutil = mavutil_original
+
+    def ut_f1_entrada_guided_con_publicacion():
+        def cuerpo():
+            e = EscenarioIntegrado("ALT_HOLD")
+            for _ in range(25):
+                r = e.paso("ALT_HOLD")
+            assert e.pub.poses_publicadas >= FRAMES_VALIDACION_REQ and e.tx == [], "F1-R02-a"
+            r = e.paso("GUIDED")
+            assert not e.fsm.en_fallo_transporte_latched, "F1-R02-b: entrar en GUIDED enclavó transporte"
+            assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and e.tx and e.tx[-1] > 0.0, r
+            for _ in range(30):
+                r = e.paso("GUIDED")
+            assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and not e.fsm.en_fallo_transporte_latched, "F1-R02-c"
+            return "F1-R02: seleccionar GUIDED con publicación activa inicia control sin fallo de transporte"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f1_salida_guided_validacion_con_publicacion():
+        def cuerpo():
+            e = EscenarioIntegrado("GUIDED")    # Arranque ya en GUIDED: no hay selección observada
+            for _ in range(25):
+                r = e.paso("GUIDED")
+            assert r["estado_final"] == EstadoVuelo.VALIDACION and e.tx == [], "F1-R76: GUIDED previo al arranque inició control"
+            for _ in range(30):
+                r = e.paso("ALT_HOLD")
+            assert not e.fsm.en_fallo_transporte_latched and r["estado_final"] == EstadoVuelo.VALIDACION, "F1-R44"
+            assert r["estado_vision_tx"] != "NO_PUBLICADA", "F1-R44: la publicación se interrumpió"
+            return "F1-R44/R76: salir de GUIDED en VALIDACION no enclava; GUIDED previo al arranque no inicia control"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f1_hueco_no_es_fallo_transporte():
+        def cuerpo():
+            e = EscenarioIntegrado("ALT_HOLD")
+            for _ in range(20):
+                e.paso("ALT_HOLD")
+            e.paso("ALT_HOLD", dt=0.30)            # ciclo lento aislado (0,25-0,5 s)
+            for _ in range(20):
+                r = e.paso("ALT_HOLD")
+            assert not e.fsm.en_fallo_transporte_latched and not e.fsm.en_emergencia_latched, "F1-I10"
+            assert r["estado_vision_tx"] != "NO_PUBLICADA", "F1-I10: no se reanudó la publicación"
+            return "F1-I10: un hueco de 0,30 s en VALIDACION reinicia la cuenta y la publicación sin fallo irrecuperable"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f1_cero_tras_fallo_publicacion():
+        def cuerpo():
+            e = EscenarioIntegrado("ALT_HOLD")
+            for _ in range(20):
+                e.paso("ALT_HOLD")
+            for _ in range(5):
+                r = e.paso("GUIDED")
+            assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and e.tx[-1] > 0.0, "F1-R03 setup"
+            n_tx = len(e.tx)
+            e.veh.fallar_publicacion = True
+            r = e.paso("GUIDED")
+            if r["estado_vision_tx"] == "LIMITADO_FRECUENCIA":
+                r = e.paso("GUIDED")
+            assert e.fsm.en_fallo_transporte_latched and r["estado_final"] == EstadoVuelo.EMERGENCIA, r
+            assert len(e.tx) > n_tx and e.tx[-1] == 0.0, "F1-R03: no se envió la orden cero tras el fallo de publicación"
+            assert r["resultado_transporte"] == "CERO_ENVIADO_CON_TRANSPORTE_ENCLAVADO", r["resultado_transporte"]
+            assert "FALLO_PUBLICACION_VISION" in e.fsm.causa_emergencia
+            return "F1-R03: tras fallo de publicación en control se intenta la orden cero en el mismo ciclo"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f1_vision_publicada_en_emergencia():
+        def cuerpo():
+            e = EscenarioIntegrado("ALT_HOLD")
+            for _ in range(20):
+                e.paso("ALT_HOLD")
+            for _ in range(5):
+                r = e.paso("GUIDED")
+            assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO, "F1-R05 setup"
+            e.det.z = None
+            r = e.paso("GUIDED")
+            assert r["estado_final"] == EstadoVuelo.EMERGENCIA and e.fsm.causa_emergencia == "PERDIDA_VISION_EN_CONTROL"
+            e.det.z = 100.0
+            publicadas = []
+            for _ in range(20):
+                r = e.paso("GUIDED")
+                publicadas.append(r["estado_vision_tx"])
+                assert r["estado_final"] == EstadoVuelo.EMERGENCIA and e.tx[-1] == 0.0, "F1-R05: control reanudado"
+            assert any(p.startswith("POSE") for p in publicadas), "F1-R05: sin publicación de visión en EMERGENCIA"
+            assert e.fsm.causa_emergencia == "PERDIDA_VISION_EN_CONTROL", "F1-I05: causa no conservada"
+            return "F1-R05/I05: en EMERGENCIA se publica visión validada sin reanudar control y se conserva la causa"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f1_evaluar_disponibilidad():
+        class Obj:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+        params_ok = {"VISO_TYPE": 3.0, "VISO_POS_X": 0.0, "VISO_POS_Y": 0.0, "VISO_POS_Z": 0.0,
+                     "EK3_SRC1_POSXY": 6.0, "EK3_SRC1_VELXY": 6.0, "EK3_SRC1_POSZ": 1.0,
+                     "EK3_SRC1_VELZ": 6.0, "EK3_SRC1_YAW": 1.0}
+        def veh(**cambios):
+            base = dict(parameters=dict(params_ok), last_heartbeat=0.2, ekf_ok=True, armed=True,
+                        system_status=Obj(state="ACTIVE"),
+                        location=Obj(local_frame=Obj(north=0.1, east=0.0, down=-1.5)))
+            base.update(cambios)
+            return Obj(**base)
+        anterior = os.environ.get("AUD05_EKF_FUSION_CONFIRMADA")
+        os.environ["AUD05_EKF_FUSION_CONFIRMADA"] = "1"
+        try:
+            assert evaluar_disponibilidad_control(veh(), "GUIDED", True, 10) == (True, "DISPONIBLE")
+            casos = [
+                ((veh(), "ALT_HOLD", True, 10), "MODO_NO_GUIDED"),
+                ((veh(), "GUIDED", False, 10), "SELECCION_GUIDED_NO_OBSERVADA"),
+                ((veh(armed=False), "GUIDED", True, 10), "VEHICULO_NO_ARMADO"),
+                ((veh(system_status=Obj(state="CRITICAL")), "GUIDED", True, 10), "ESTADO_SISTEMA_CRITICAL"),
+                ((veh(last_heartbeat=2.5), "GUIDED", True, 10), "HEARTBEAT_ANTIGUO"),
+                ((veh(ekf_ok=False), "GUIDED", True, 10), "EKF_NO_REPORTA_ESTADO_OK"),
+                ((veh(), "GUIDED", True, 9), "POSES_VISION_INSUFICIENTES"),
+            ]
+            # Configuración EKF del .param de referencia (GPS, VISO_TYPE=0): no disponible.
+            params_gps = dict(params_ok, VISO_TYPE=0.0, EK3_SRC1_POSXY=3.0, EK3_SRC1_VELXY=3.0, EK3_SRC1_VELZ=3.0)
+            casos.append(((veh(parameters=params_gps), "GUIDED", True, 10), "PARAMETRO_EKF_INCOMPATIBLE:VISO_TYPE"))
+            for args, esperado in casos:
+                ok, motivo = evaluar_disponibilidad_control(*args)
+                assert ok is False and esperado in motivo, (esperado, motivo)
+        finally:
+            if anterior is None:
+                os.environ.pop("AUD05_EKF_FUSION_CONFIRMADA", None)
+            else:
+                os.environ["AUD05_EKF_FUSION_CONFIRMADA"] = anterior
+        return "F1-DISPONIBILIDAD: modo, selección observada, armado, estado, heartbeat, EKF, fuente externa y poses"
+
+    def ut_f1_seleccion_guided():
+        f = actualizar_seleccion_guided
+        assert f(False, "ALT_HOLD", "GUIDED", True) is True, "selección normal"
+        assert f(True, "GUIDED", "GUIDED", True) is True, "se mantiene en GUIDED"
+        assert f(False, "GUIDED", "GUIDED", True) is False, "GUIDED previo al arranque"
+        assert f(False, "DESCONOCIDO", "GUIDED", True) is False, "tras modo desconocido"
+        assert f(False, "STABILIZE", "GUIDED", False) is False, "seleccionado desarmado"
+        assert f(True, "GUIDED", "GUIDED", False) is False, "desarme en GUIDED"
+        assert f(False, "GUIDED", "GUIDED", True) is False, "rearmar en GUIDED sin nueva selección"
+        assert f(True, "GUIDED", "ALT_HOLD", True) is False, "salida de GUIDED"
+        assert f(False, "LAND", "GUIDED", True) is True, "selección desde LAND/RTL con SWC"
+        return "F1-SELECCION: GUIDED cuenta como intención solo si se observa el paso con el vehículo armado"
+
+    def ut_f1_land_rtl_sin_ordenes():
+        def cuerpo():
+            for modo in ("LAND", "RTL"):
+                e = EscenarioIntegrado("ALT_HOLD")
+                for _ in range(20):
+                    e.paso("ALT_HOLD")
+                for _ in range(5):
+                    r = e.paso("GUIDED")
+                assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO, "setup"
+                n_tx = len(e.tx)
+                for _ in range(20):
+                    r = e.paso(modo)
+                    assert r["orden_mavlink"] is None, (modo, r["orden_mavlink"])
+                assert len(e.tx) == n_tx, f"{modo}: se enviaron consignas en {modo}"
+                assert r["estado_final"] == EstadoVuelo.EMERGENCIA and e.fsm.causa_emergencia == f"SALIDA_DE_GUIDED_A_{modo}"
+                assert r["estado_vision_tx"] != "NO_PUBLICADA", f"{modo}: se dejó de publicar visión"
+                # Recuperación: el piloto, no LAND/RTL.
+                r = e.paso("ALT_HOLD")
+                assert not e.fsm.en_emergencia_latched and r["estado_final"] == EstadoVuelo.VALIDACION
+            return "F1-LAND/RTL: sin consignas en LAND/RTL, visión publicada, recuperación por el piloto"
+        return con_mavlink_simulado(cuerpo)
+
     pruebas = [
         ut_pose_externa_transformacion, ut_id_objetivo_none_rechazado, ut_bloqueo_hasta_ekf_valido, ut_publicador_vision_mavlink_mock,
         ut_01, ut_02, ut_03, ut_04, ut_05, ut_06, ut_07, ut_08, ut_09,
-        ut_10, ut_11, ut_12, ut_13, ut_14, ut_15, ut_15f, ut_mascara_mavlink_velocidad_xy, ut_cierre_recursos_excepciones, ut_pasarela_bloquea_movimiento_enclavado, ut_rearme_no_borra_fallo_transporte, ut_rearme_negativo,
-        ut_frame_estricto, ut_dt_invalidos_no_vision, ut_seleccion_id_objetivo, ut_integridad_calibracion_y_dt, ut_16, ut_17, ut_18, ut_dt_limite_ciclo_integrado
+        ut_10, ut_11, ut_12, ut_13, ut_14, ut_15, ut_15f, ut_mascara_mavlink_velocidad, ut_cierre_recursos_excepciones, ut_pasarela_bloquea_movimiento_enclavado, ut_rearme_no_borra_fallo_transporte, ut_rearme_negativo,
+        ut_frame_estricto, ut_dt_invalidos_no_vision, ut_seleccion_id_objetivo, ut_integridad_calibracion_y_dt, ut_16, ut_17, ut_18, ut_dt_limite_ciclo_integrado,
+        ut_f1_salida_a_modo_no_piloto, ut_f1_disponibilidad_vigilada_en_control, ut_f1_rearme_sin_emergencia,
+        ut_f1_consigna_y_admision, ut_f1_entrada_guided_con_publicacion, ut_f1_salida_guided_validacion_con_publicacion,
+        ut_f1_hueco_no_es_fallo_transporte, ut_f1_cero_tras_fallo_publicacion, ut_f1_vision_publicada_en_emergencia,
+        ut_f1_evaluar_disponibilidad, ut_f1_seleccion_guided, ut_f1_land_rtl_sin_ordenes,
     ]
 
+    fallos = 0
     for fn_prueba in pruebas:
-        descripcion = fn_prueba()
-        print(f"  [PASS] {descripcion}")
+        try:
+            descripcion = fn_prueba()
+            print(f"  [PASS] {descripcion}")
+        except Exception as exc:
+            fallos += 1
+            print(f"  [FAIL] {fn_prueba.__name__}: {type(exc).__name__}: {exc}")
 
     print("=" * 80)
-    print(f"RESULTADO DE EJECUCIÓN EN CONSOLA: {len(pruebas)}/{len(pruebas)} FUNCIONES DE PRUEBA SUPERADAS")
+    print(f"RESULTADO DE EJECUCIÓN EN CONSOLA: {len(pruebas) - fallos}/{len(pruebas)} FUNCIONES DE PRUEBA SUPERADAS")
     print("=" * 80)
+    return fallos
 
 
 def ejecutar_cierre_seguro(nombre, accion, informar=print):
@@ -1899,9 +2463,15 @@ def main():
     cap = None
     archivo_log = None
     fsm = None
+    ordenes_enviadas_en_sesion = False
+    publicador_vision = None
 
     try:
-        vehiculo = connect('udpin:0.0.0.0:14550', wait_ready=True)
+        # Por defecto, el enlace del dron (ESP8266). AUD05_CONEXION permite el SITL de
+        # Mission Planner (p. ej. tcp:127.0.0.1:5762) sin editar el código.
+        cadena_conexion = os.environ.get("AUD05_CONEXION", "udpin:0.0.0.0:14550")
+        print(f"[CONEXIÓN] {cadena_conexion}")
+        vehiculo = connect(cadena_conexion, wait_ready=True)
 
         mtx, dist, npz_desde_disco, cal_matriz_ok, motivo_cal = cargar_calibracion_optica()
         print(f"[CALIBRACIÓN] Estado: {motivo_cal} | Autorizada para GUIDED: {cal_matriz_ok}")
@@ -1934,9 +2504,13 @@ def main():
         distancia_filtrada = kalman.X[0, 0]
         velocidad_segura = 0.0
         t_inicio_mono = time.monotonic()
-        t_ultimo_ciclo = time.monotonic()
+        t_ultimo_ciclo = None  # El primer ciclo no mide pausa de bucle (arranque de cámara)
         t_ultima_medida_valida = None
         modo_anterior = vehiculo.mode.name if vehiculo.mode is not None else "DESCONOCIDO"
+        # Intención del piloto: selección de GUIDED observada en esta sesión. Un GUIDED
+        # ya activo al arrancar o tras un modo desconocido no cuenta como selección.
+        seleccion_guided_observada = False
+        ordenes_enviadas_en_sesion = False
 
         ruta_log = os.path.join(
             os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else ".",
@@ -1952,25 +2526,29 @@ def main():
             ret, frame = cap.read()
             t_actual = time.monotonic()
             t_rel = t_actual - t_inicio_mono
-            dt_ciclo = max(0.001, t_actual - t_ultimo_ciclo)
+            dt_ciclo = (1.0 / FRECUENCIA_VISION_OBJETIVO_HZ if t_ultimo_ciclo is None
+                        else max(0.001, t_actual - t_ultimo_ciclo))
             t_ultimo_ciclo = t_actual
             
             modo_pixhawk = vehiculo.mode.name if vehiculo.mode is not None else "DESCONOCIDO"
+            seleccion_guided_observada = actualizar_seleccion_guided(
+                seleccion_guided_observada, modo_anterior, modo_pixhawk, getattr(vehiculo, "armed", None)
+            )
 
             if hay_transicion_guided(modo_anterior, modo_pixhawk):
                 t_ultima_medida_valida = None
 
             if not ret or frame is None:
                 estado_previo = fsm.estado
-                estado_actual = fsm.forzar_emergencia(transporte_roto=False)
+                estado_actual = fsm.forzar_emergencia(transporte_roto=False, causa="FALLO_CAMARA (cap.read False)")
                 distancia_anterior = None
                 velocidad_segura = 0.0
                 vel_env_str = "NO_ENV"
                 estado_env = "NO_GUIDED"
-                if modo_pixhawk == "GUIDED":
+                if modo_pixhawk == "GUIDED" and ordenes_enviadas_en_sesion:
                     ok_env, estado_env = despachar_orden_mavlink(enviar_velocidad_mavlink, vehiculo, 0.0, fsm=fsm)
                     if not ok_env:
-                        fsm.forzar_emergencia(transporte_roto=True)
+                        fsm.forzar_emergencia(transporte_roto=True, causa=f"FALLO_ENVIO_CERO ({estado_env})")
                         ok_comp, estado_comp = despachar_orden_mavlink(
                             enviar_velocidad_mavlink, vehiculo, 0.0, fsm=fsm
                         )
@@ -1989,6 +2567,11 @@ def main():
                     archivo_log.write(texto_err)
                 break
 
+            disponible, motivo_disponibilidad = evaluar_disponibilidad_control(
+                vehiculo, modo_pixhawk, seleccion_guided_observada,
+                publicador_vision.poses_publicadas, exigir_confirmacion=True
+            )
+
             # Invocación centralizada del ciclo de control integrado unificado
             res_ciclo = ejecutar_ciclo_control_integrado(
                 fsm=fsm, kalman=kalman, validador=validador, mtx=mtx, dist=dist,
@@ -2001,7 +2584,7 @@ def main():
                 offset_camara_cuerpo_m=offset_camara_cuerpo_m,
                 origen_ekf_en_pared_m=origen_ekf_en_pared_m,
                 publicador_vision=publicador_vision,
-                navegacion_ekf_valida=(verificar_configuracion_ekf_externa(vehiculo, exigir_confirmacion=True)[0] and modo_pixhawk == "GUIDED" and publicador_vision.poses_publicadas >= FRAMES_VALIDACION_REQ)
+                navegacion_ekf_valida=disponible
             )
 
             estado_actual = res_ciclo["estado_final"]
@@ -2014,6 +2597,8 @@ def main():
             resultado_transporte = res_ciclo["resultado_transporte"]
             z_candidata = res_ciclo["z_candidata"]
             motivo_rechazo = res_ciclo["motivo_rechazo"]
+            if ok_envio and orden_mavlink is not None:
+                ordenes_enviadas_en_sesion = True
             if z_candidata is not None:
                 t_ultima_medida_valida = t_actual
             elif publicador_vision is not None:
@@ -2023,14 +2608,17 @@ def main():
 
             # Construcción de la interfaz y traza con estado sincronizado
             if orden_mavlink is None:
-                estado_modo = f"{modo_pixhawk} (Piloto Manual)"
+                estado_modo = (
+                    f"{modo_pixhawk} (Piloto Manual)" if modo_pixhawk in MODOS_PILOTO
+                    else f"{modo_pixhawk} (sin consigna externa)"
+                )
                 vel_env_str = "NO_ENV"
             elif resultado_transporte == "ERROR_TRANSPORTE_ACTUAL":
                 estado_modo = f"ERROR_ENVIO ({estado_transporte})"
                 vel_env_str = "ERR_ENV"
             elif resultado_transporte == "BLOQUEADO_POR_FALLO_PREVIO" or fsm.en_fallo_transporte_latched:
-                estado_modo = "GUIDED (ENCLAVAMIENTO ACTIVO)"
-                vel_env_str = "BLOQUEADO"
+                estado_modo = "GUIDED (ENCLAVAMIENTO DE TRANSPORTE)"
+                vel_env_str = "+0.00m/s" if ok_envio else "BLOQUEADO"
             else:
                 estado_modo = (
                     "GUIDED (Control Autónomo)"
@@ -2039,7 +2627,7 @@ def main():
                         and cal_matriz_ok
                         and estado_actual == EstadoVuelo.CONTROL_ACTIVO
                     )
-                    else "GUIDED (Parada Segura 0 m/s)"
+                    else "GUIDED (orden cero enviada; parada no confirmada)"
                 )
                 vel_env_str = (
                     f"{orden_mavlink:+.2f}m/s"
@@ -2072,6 +2660,9 @@ def main():
             cv2.putText(frame, f"Modo: {estado_modo}", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 100, 100), 2)
             cv2.putText(frame, f"VelZ Calc: {velocidad_segura:+.2f} m/s | Env: {vel_env_str}", (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 0), 2)
             cv2.putText(frame, f"Filtro: {motivo_rechazo}", (20, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            texto_causa = (f"Causa: {fsm.causa_emergencia}" if fsm.en_emergencia_latched
+                           else f"Disp: {motivo_disponibilidad}")
+            cv2.putText(frame, texto_causa, (20, 215), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
             cv2.putText(frame, f"Z Cand: {z_cand_str.strip()} | Z Est: {distancia_filtrada:.1f}cm", (20, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
 
             edad_medida_s = (
@@ -2084,7 +2675,9 @@ def main():
                 f"Modo: {modo_pixhawk:10s} | Z_Cand: {z_cand_str} | "
                 f"Z_Est: {distancia_filtrada:6.1f}cm | Vz_K: {kalman.X[1, 0]:+6.2f}cm/s | "
                 f"Edad: {fsm.tiempo_ciego*1000.0:4.0f}ms | VelZ: {velocidad_segura:+.2f} m/s | "
-                f"Env: {vel_env_str:8s} | ResultadoTx: {resultado_transporte:34s} | Filtro: {motivo_rechazo}\n"
+                f"Env: {vel_env_str:8s} | ResultadoTx: {resultado_transporte:34s} | Filtro: {motivo_rechazo} | "
+                f"Disp: {motivo_disponibilidad} | Causa: {fsm.causa_emergencia or '-'} | "
+                f"VisTx: {res_ciclo['estado_vision_tx']} | Evento: {res_ciclo['evento_modo'] or '-'}\n"
             )
             print(texto_log.strip())
             if archivo_log:
@@ -2115,6 +2708,10 @@ def main():
                     calibracion_autorizada=condiciones["calibracion_autorizada"],
                     transporte_verificado=condiciones["transporte_verificado"]
                 )
+                if rearme_ok:
+                    # Tras desenclavar se parte de cero: sin poses ni distancias antiguas.
+                    publicador_vision.invalidar_historial()
+                    distancia_anterior = None
                 estado_rearme = "ACEPTADO" if rearme_ok else "RECHAZADO"
                 print(
                     f"[REARME SUPERVISADO] {estado_rearme} | "
@@ -2131,7 +2728,7 @@ def main():
         # de emergencia antes de iniciar la secuencia de cierre.
         if fsm is not None:
             try:
-                fsm.forzar_emergencia(transporte_roto=False)
+                fsm.forzar_emergencia(transporte_roto=False, causa=f"EXCEPCION_BUCLE ({type(e).__name__})")
             except Exception as exc_fsm:
                 print(
                     "[ERROR CRÍTICO] No se pudo activar la emergencia: "
@@ -2157,7 +2754,8 @@ def main():
     finally:
 
         try:
-            if DRONEKIT_DISPONIBLE and vehiculo is not None and vehiculo.mode is not None and vehiculo.mode.name == "GUIDED":
+            if (DRONEKIT_DISPONIBLE and vehiculo is not None and vehiculo.mode is not None
+                    and vehiculo.mode.name == "GUIDED" and ordenes_enviadas_en_sesion):
                 ok_parada, estado_parada = despachar_orden_mavlink(
                     enviar_velocidad_mavlink, vehiculo, 0.0, fsm=fsm
                 )
@@ -2175,7 +2773,8 @@ def main():
                     if archivo_log is not None:
                         archivo_log.write("[CIERRE] ORDEN_CERO_ENVIADA; parada física no confirmada\n")
             else:
-                print("[CIERRE] No se envió orden cero: vehículo no disponible o modo distinto de GUIDED.")
+                print("[CIERRE] No se envió orden cero: vehículo no disponible, modo distinto de GUIDED "
+                      "o el programa no envió ninguna orden en esta sesión.")
         except Exception as exc:
             if fsm is not None:
                 fsm.forzar_emergencia(transporte_roto=True)
@@ -2197,6 +2796,6 @@ def main():
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        ejecutar_pruebas_unitarias()
+        sys.exit(1 if ejecutar_pruebas_unitarias() else 0)
     else:
         main()

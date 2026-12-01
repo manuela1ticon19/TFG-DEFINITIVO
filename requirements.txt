@@ -1,0 +1,4 @@
+# Python >= 3.10. Un solo paquete OpenCV: no instalar a la vez opencv-python ni -headless.
+numpy==2.2.6
+opencv-contrib-python==5.0.0.93
+pytest==7.4.0
