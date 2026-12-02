@@ -1,3 +1,7 @@
 resultados/
 __pycache__/
 .pytest_cache/
+
+# fotos de calibracion (salen personas)
+resultados/fase2/calib_*/img_*.png
+resultados/fase2/_diag_*.png
