@@ -1,0 +1,3 @@
+# Scripts que se ejecutan en WSL (bash): siempre con finales de línea LF.
+*.sh text eol=lf
+herramientas/*.parm text eol=lf

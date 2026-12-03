@@ -4,6 +4,11 @@
 Extraído y adaptado de AUD-05_v5.22_vision_externa_candidata.py. Solo depende de
 OpenCV y NumPy: no contiene comunicación con el autopiloto ni órdenes de control.
 Unidades: cm, segundos y píxeles. Umbrales: valores de diseño preliminares.
+
+Fase 3, P3 (2026-12-02): D-2, pérdida de vídeo (gris medio < 60 o diferencia media con el
+fotograma anterior > 20 → PERDIDA_VIDEO, sin detección) y D-5, Z válida solo con el centro
+del marcador a <= 25° del eje óptico en horizontal (RECHAZO_ANGULO). Ambos cuentan como
+observación no válida.
 """
 import hashlib
 from dataclasses import dataclass, field
@@ -145,19 +150,29 @@ class ValidadorVisual:
     MRE). Es una condición necesaria, no suficiente.
     """
 
-    def __init__(self, limite_mre=8.0, z_min=20.0, z_max=250.0, vel_max_cm_s=1200.0):
+    def __init__(self, limite_mre=8.0, z_min=20.0, z_max=250.0, vel_max_cm_s=1200.0,
+                 angulo_max_deg=25.0):
         # 1200 cm/s equivale a los 40 cm por frame a 30 FPS del diseño original.
+        # D-5 (Fase 2): Z válida solo con el centro del marcador a <= 25° del eje óptico
+        # en horizontal; fuera, la Z se sobreestima (+4 % a 45°, +8,6 % a 49°).
         self.limite_mre = _positivo(limite_mre, "limite_mre")
         self.z_min = _positivo(z_min, "z_min")
         self.z_max = _positivo(z_max, "z_max")
         self.vel_max_cm_s = _positivo(vel_max_cm_s, "vel_max_cm_s")
+        self.angulo_max_deg = _positivo(angulo_max_deg, "angulo_max_deg")
         if self.z_min >= self.z_max:
             raise ValueError("Se requiere z_min < z_max.")
+        if self.angulo_max_deg >= 90.0:
+            raise ValueError("Se requiere angulo_max_deg < 90.")
 
-    def auditar(self, z, mre, z_anterior=None, dt=None):
+    def auditar(self, z, mre, z_anterior=None, dt=None, x=None):
+        """x: desplazamiento horizontal del centro del marcador en la cámara (cm), para D-5.
+        Si es None no se comprueba el ángulo (uso aislado del validador)."""
         try:
             z = validar_escalar_real_finito(z, "z")
             mre = validar_escalar_real_finito(mre, "mre")
+            if x is not None:
+                x = validar_escalar_real_finito(x, "x")
         except ValueError as e:
             return False, f"RECHAZO_MEDIDA_INVALIDA ({e})"
         if mre < 0.0:
@@ -166,6 +181,10 @@ class ValidadorVisual:
             return False, f"RECHAZO_MRE ({mre:.1f}px)"
         if not self.z_min <= z <= self.z_max:
             return False, f"RECHAZO_RANGO ({z:.1f}cm)"
+        if x is not None:
+            angulo = float(np.degrees(np.arctan2(abs(x), z)))
+            if angulo > self.angulo_max_deg:
+                return False, f"RECHAZO_ANGULO ({angulo:.1f}deg)"
         if z_anterior is not None:
             try:
                 salto = abs(z - validar_escalar_real_finito(z_anterior, "z_anterior"))
@@ -322,7 +341,13 @@ class Resultado:
 
 class ProcesadorVision:
     def __init__(self, calibracion, lado_cm=LADO_REAL_CM, id_objetivo=ID_ARUCO_OBJETIVO,
-                 validador=None, kalman=None, gestor=None, detector=None):
+                 validador=None, kalman=None, gestor=None, detector=None,
+                 gris_min=60.0, dif_max=20.0):
+        # D-2 (Fase 2, C3): el ruido de pérdida de vídeo llega con ret=True. Imagen real:
+        # gris medio 123-125, diferencia con el anterior 2,5-7; ruido: 25-30 y 30-33.
+        self.gris_min = _positivo(gris_min, "gris_min")
+        self.dif_max = _positivo(dif_max, "dif_max")
+        self.gris_anterior = None
         self.cal = calibracion
         self.puntos_3d = puntos_marcador(lado_cm)
         self.id_objetivo = _entero(id_objetivo, "id_objetivo", 0, 49)
@@ -396,6 +421,16 @@ class ProcesadorVision:
         if r.motivo != "OK":
             return
         gris = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        # D-2: pérdida de vídeo (gris medio bajo o cambio brusco respecto al anterior).
+        # Se descartan las detecciones del fotograma y cuenta como pérdida (D-1).
+        anterior, self.gris_anterior = self.gris_anterior, gris
+        media = float(gris.mean())
+        dif = (float(cv2.absdiff(gris, anterior).mean())
+               if anterior is not None and anterior.shape == gris.shape else None)
+        if media < self.gris_min or (dif is not None and dif > self.dif_max):
+            texto_dif = "-" if dif is None else f"{dif:.1f}"
+            r.motivo = f"PERDIDA_VIDEO (gris {media:.1f}, dif {texto_dif})"
+            return
         esquinas, ids, _ = self.detector.detectMarkers(gris)
         r.ids = [] if ids is None else [int(i) for i in np.asarray(ids).reshape(-1)]
         r.esquinas, r.motivo = seleccionar_marcador_objetivo(esquinas, ids, self.id_objetivo)
@@ -412,7 +447,7 @@ class ProcesadorVision:
         r.rvec = rvec.reshape(3)
         r.x, r.y, r.z = (float(v) for v in tvec.reshape(3))
         dt = None if self.z_anterior is None else r.t - self.gestor.t_ultima
-        r.valida, r.motivo = self.validador.auditar(r.z, r.mre, self.z_anterior, dt)
+        r.valida, r.motivo = self.validador.auditar(r.z, r.mre, self.z_anterior, dt, x=r.x)
 
     def _estimar(self, r):
         if r.valida:

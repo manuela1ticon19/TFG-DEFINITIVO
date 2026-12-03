@@ -1,0 +1,10 @@
+# Fase 3, P8 — Failsafes del SITL iguales a los del .param de la placa (Param_Pixhawk_2511.param).
+# Solo para el SITL. La batería se deja en la configuración del SITL: la prueba de umbrales
+# de 4S con una 3S se hace después, cambiando BATT_LOW_VOLT desde Mission Planner.
+FS_THR_ENABLE 1
+FS_GCS_ENABLE 1
+FS_GCS_TIMEOUT 5
+FS_EKF_ACTION 1
+FS_EKF_THRESH 0.8
+GUID_TIMEOUT 3
+SYSID_MYGCS 255

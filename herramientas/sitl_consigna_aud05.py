@@ -138,9 +138,11 @@ class Registro:
 
 
 def conectar_sitl(cadena):
-    m = re.fullmatch(r"tcp:(127\.0\.0\.1|localhost):(\d+)", cadena)
+    # SITL local o en WSL (Fase 3, P8: red privada 172.16.0.0/12 de WSL2). El dron real va por
+    # UDP 14550 (ESP8266), que no se admite. El aislamiento se acredita además con SIM_SPEEDUP.
+    m = re.fullmatch(r"tcp:(127\.0\.0\.1|localhost|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}):(\d+)", cadena)
     if m is None or int(m.group(2)) not in PUERTOS_SITL:
-        abortar(f"Solo se admite tcp:127.0.0.1 en los puertos {PUERTOS_SITL} (SITL).")
+        abortar(f"Solo se admite tcp:127.0.0.1 o la IP de WSL (172.16-31.x.x) en los puertos {PUERTOS_SITL} (SITL).")
     from dronekit import connect
     veh = connect(cadena, wait_ready=True, heartbeat_timeout=15)
     t0 = time.monotonic()
