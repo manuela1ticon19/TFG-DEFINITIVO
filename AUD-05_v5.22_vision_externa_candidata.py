@@ -44,6 +44,15 @@ Revisión 2026-11-26 (b):
   desarmar (rearmar en GUIDED, o 'r' en tierra, no reanudan sin nueva selección).
 - El programa no ordena cambios de modo (sin LAND/RTL automáticos; VehicleMode retirado).
 - AUD05_CONEXION permite conectar al SITL; por defecto udpin:0.0.0.0:14550.
+
+Revisión Fase 3, P2 (D-4, 2026-12-02): la percepción se toma de percepcion.py, la
+implementación de referencia medida en la Fase 2. Se retiran las copias locales del
+detector, la selección de ID, el validador, el filtro de Kalman y la calibración antigua
+escrita en el código (MTX/DIST_RUNCAM_CALIBRADA). AUD-05 usa de cada fotograma la medida
+validada (r.valida, r.z) y la estimación filtrada (r.z_est); la FSM, la publicación al
+EKF y el control siguen siendo de AUD-05. Efectos: refinado subpíxel de esquinas, filtro
+cinemático con el dt real (1200 cm/s·dt; 40 cm a 30 FPS) y Kalman con predicción por
+tiempo real. Sin calibración .npz válida no hay respaldo: el programa no arranca.
 """
 
 # --- PARCHE DE COMPATIBILIDAD PARA PYTHON 3.10+ (DRONEKIT) ---
@@ -60,6 +69,8 @@ from enum import Enum
 import cv2
 import numpy as np
 
+import percepcion as pc  # D-4: implementación de referencia de la percepción
+
 # Importación defensiva de librerías de vuelo (permite ejecutar --test sin hardware ni enlace)
 try:
     from dronekit import connect  # El programa nunca cambia de modo (ni LAND ni RTL).
@@ -68,52 +79,22 @@ try:
 except ImportError:
     DRONEKIT_DISPONIBLE = False
 
-def crear_detector_aruco():
-    """Crea detector compatible con OpenCV antiguo y nuevo; falla explícitamente si falta ArUco."""
-    if not hasattr(cv2, "aruco"):
-        raise RuntimeError("Esta instalación de OpenCV no incluye cv2.aruco; instale opencv-contrib-python.")
-    diccionario = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-    if hasattr(cv2.aruco, "DetectorParameters"):
-        parametros = cv2.aruco.DetectorParameters()
-    elif hasattr(cv2.aruco, "DetectorParameters_create"):
-        parametros = cv2.aruco.DetectorParameters_create()
-    else:
-        raise RuntimeError("API DetectorParameters de OpenCV no disponible.")
-    if hasattr(cv2.aruco, "ArucoDetector"):
-        return cv2.aruco.ArucoDetector(diccionario, parametros)
-    # OpenCV 4.6 y anteriores: adaptador de la API funcional antigua.
-    class DetectorCompat:
-        def detectMarkers(self, imagen_gris):
-            return cv2.aruco.detectMarkers(imagen_gris, diccionario, parameters=parametros)
-    return DetectorCompat()
-
-
 # ==========================================
 # 1. CONSTANTES DE SEGURIDAD Y CONTROL
 # ==========================================
 DISTANCIA_OBJETIVO_CM = 80.0
 MAX_VELOCIDAD = 0.30             # Límite máximo de velocidad longitudinal (m/s)
 Kp_z = 0.015                     # Ganancia proporcional longitudinal ((m/s)/cm)
-LADO_REAL_CM = 35.8              # Longitud real medida del marcador ArUco (cm)
-RESOLUCION_CALIBRADA = (640, 480)  # (ancho, alto) exigido por la calibración óptica
-EXIGIR_NPZ_DESDE_DISCO = True      # True: bloquea control autónomo si falta el archivo .npz
-
-# Parámetros ópticos calibrados de referencia estricta para la RunCam Nano 2 (640x480)
-MTX_RUNCAM_CALIBRADA = np.array([
-    [315.73111283,    0.0,        335.28098147],
-    [   0.0,        321.41073403, 276.77736896],
-    [   0.0,          0.0,          1.0       ]
-], dtype=np.float64)
-DIST_RUNCAM_CALIBRADA = np.array(
-    [[-0.27058807, 0.04556817, -0.02216294, -0.00290499, -0.00332127]],
-    dtype=np.float64
-)
-
-ID_ARUCO_OBJETIVO = 0  # ID fijo autorizado; no se acepta el primer marcador arbitrario.
+# Marcador, resolución e ID: los de percepcion.py (D-4), sin copias locales.
+LADO_REAL_CM = pc.LADO_REAL_CM                # Lado real medido del marcador ArUco (cm)
+RESOLUCION_CALIBRADA = pc.RESOLUCION_CALIBRADA  # (ancho, alto) de la calibración óptica
+ID_ARUCO_OBJETIVO = pc.ID_ARUCO_OBJETIVO      # ID fijo autorizado
+# Calibración: solo calibracion_runcam.npz (D-0), sin matriz de respaldo en el código.
+NOMBRE_CALIBRACION = "calibracion_runcam.npz"
 
 # --- PARÁMETROS DE LA MÁQUINA DE ESTADOS ---
 FRAMES_VALIDACION_REQ = 10         # Fotogramas consecutivos válidos para validar visión
-TIMEOUT_EMERGENCIA_S = 0.5         # Segundos máximos sin visión o bloqueo en CONTROL_ACTIVO
+TIMEOUT_EMERGENCIA_S = 0.5         # D-1: pérdida de visión tolerada en CONTROL_ACTIVO (15 fotogramas)
 MAX_DT_VALIDACION_S = 0.25         # Intervalo máximo admisible entre frames en VALIDACION
 EPSILON_TIEMPO_S = 1e-6            # Tolerancia numérica IEEE 754
 MAX_DT_CICLO_S = TIMEOUT_EMERGENCIA_S  # Pausa de ciclo inadmisible: enclavar emergencia
@@ -139,7 +120,9 @@ MAVLINK_FRAME_VELOCIDAD = "MAV_FRAME_BODY_OFFSET_NED"
 ALTURA_CENTRO_ARUCO_M = 1.5
 FRECUENCIA_VISION_MIN_HZ = 4.0
 FRECUENCIA_VISION_OBJETIVO_HZ = 30.0
-TIMEOUT_POSE_EXTERNA_S = 0.25
+# D-1: el hueco de publicación tolerado es el mismo que la tolerancia a la pérdida de
+# visión en CONTROL_ACTIVO (0,5 s); con 0,25 s la disponibilidad caía antes que la visión.
+TIMEOUT_POSE_EXTERNA_S = TIMEOUT_EMERGENCIA_S
 EKF_EXTERNAL_NAV_VALUE = 6
 
 
@@ -157,40 +140,6 @@ def validar_escalar_real_finito(valor, nombre_parametro):
     if not np.isfinite(resultado):
         raise ValueError(f"Parámetro '{nombre_parametro}': el valor debe ser finito (recibido {valor}).")
     return resultado
-
-
-def seleccionar_marcador_objetivo(esquinas, ids, id_objetivo):
-    """
-    Selecciona siempre el mismo ID objetivo en cualquier camino de control.
-    Retorna (esquinas_2d, indice, motivo).
-    """
-    if esquinas is None or ids is None or len(ids) == 0:
-        return None, None, "ARUCO_NO_DETECTADO"
-    try:
-        ids_planos = np.asarray(ids).reshape(-1)
-    except Exception as e:
-        return None, None, f"ARUCO_IDS_INVALIDOS ({type(e).__name__}: {e})"
-
-    if id_objetivo is None:
-        return None, None, "ID_OBJETIVO_NO_CONFIGURADO"
-    else:
-        try:
-            id_objetivo = int(id_objetivo)
-        except (TypeError, ValueError, OverflowError):
-            return None, None, "ID_OBJETIVO_INVALIDO"
-        coincidencias = np.flatnonzero(ids_planos == id_objetivo)
-        if coincidencias.size == 0:
-            return (
-                None,
-                None,
-                f"ID_OBJETIVO_NO_DETECTADO ({id_objetivo})"
-            )
-        indice = int(coincidencias[0])
-    
-    if indice >= len(esquinas) or esquinas[indice] is None:
-        return None, None, "ARUCO_ESQUINAS_INCONSISTENTES"
-        
-    return esquinas[indice][0], indice, "OK"
 
 
 def verificar_condiciones_rearme(vehiculo, calibracion_autorizada_ok, modo_simulacion=False):
@@ -281,6 +230,11 @@ class FSM_Seguridad:
     @property
     def referencia_visual_validada(self):
         return self.estado == EstadoVuelo.CONTROL_ACTIVO and not self.en_fallo_transporte_latched and not self.en_emergencia_latched
+
+    @property
+    def en_hueco_vision(self):
+        """D-1: en CONTROL_ACTIVO sin medida válida en este ciclo, dentro de la tolerancia."""
+        return self.estado == EstadoVuelo.CONTROL_ACTIVO and self.tiempo_ciego > 0.0
 
     def reiniciar_a_busqueda(self):
         """Rearme operativo por cambio de modo. Preserva enclavamientos críticos."""
@@ -412,12 +366,22 @@ class FSM_Seguridad:
             and self.ultimo_tiempo_visto is not None
             and dt_previo + EPSILON_TIEMPO_S >= self.timeout_s
         ):
-            # Watchdog de ciclo: una pausa larga es fallo aunque el frame nuevo sea válido.
+            # D-1: 0,5 s sin medida válida (mismo criterio que percepcion, que a esa edad
+            # descarta la referencia). Si venía de un hueco o este fotograma tampoco es
+            # válido, es pérdida de visión; si no, una pausa del ciclo (watchdog).
+            if not vision_valida or self.tiempo_ciego > 0.0:
+                return self._enclavar_desde_control(
+                    f"PERDIDA_VISION_EN_CONTROL ({dt_previo:.3f}s)", dt_previo)
             return self._enclavar_desde_control(f"WATCHDOG_FSM ({dt_previo:.3f}s)", dt_previo)
 
         if self.estado == EstadoVuelo.CONTROL_ACTIVO and not vision_valida:
-            # Pérdida de visión durante control activo: no seguir actuando con una pose antigua.
-            return self._enclavar_desde_control("PERDIDA_VISION_EN_CONTROL", dt_previo)
+            # D-1: pérdida breve tolerada. Se sigue en control con orden 0 (la decide
+            # ejecutar_paso_logico); no se usa pose antigua. La disponibilidad se sigue
+            # vigilando durante el hueco.
+            self.tiempo_ciego = dt_previo
+            if navegacion_ekf_valida is not True:
+                return self._enclavar_desde_control("DISPONIBILIDAD_PERDIDA_EN_CONTROL", dt_previo)
+            return self.estado
 
         if self.estado == EstadoVuelo.CONTROL_ACTIVO and navegacion_ekf_valida is not True:
             # La disponibilidad se vigila durante todo el control, no solo al entrar.
@@ -452,143 +416,9 @@ class FSM_Seguridad:
 
 
 # ==========================================
-# 4. VALIDADOR VISUAL (RECHAZO DE OUTLIERS)
+# 4-5. VALIDACIÓN Y ESTIMACIÓN: percepcion.ValidadorVisual y
+#      percepcion.FiltroKalmanCinematico, a través de percepcion.ProcesadorVision (D-4).
 # ==========================================
-class ValidadorVisual:
-    def __init__(self, limite_mre=8.0, z_min=20.0, z_max=250.0, salto_max=40.0):
-        self.limite_mre = validar_escalar_real_finito(limite_mre, "limite_mre")
-        self.z_min = validar_escalar_real_finito(z_min, "z_min")
-        self.z_max = validar_escalar_real_finito(z_max, "z_max")
-        self.salto_max = validar_escalar_real_finito(salto_max, "salto_max")
-
-        if self.limite_mre <= 0.0:
-            raise ValueError("limite_mre debe ser estrictamente positivo.")
-        if not (0.0 <= self.z_min < self.z_max):
-            raise ValueError("Se requiere 0 <= z_min < z_max.")
-        if self.salto_max <= 0.0:
-            raise ValueError("salto_max debe ser estrictamente positivo.")
-
-    def auditar(self, z_medida, z_anterior, puntos_3d, esquinas_2d, rvec, tvec, mtx, dist, estado_vuelo):
-        try:
-            z_val = validar_escalar_real_finito(z_medida, "z_medida_auditar")
-        except ValueError as e:
-            return False, f"Rechazo Valor Inválido: {e}"
-
-        z_ant_val = None
-        if z_anterior is not None:
-            try:
-                z_ant_val = validar_escalar_real_finito(z_anterior, "z_anterior")
-            except ValueError:
-                pass
-
-        try:
-            pts_proyectados, _ = cv2.projectPoints(puntos_3d, rvec, tvec, mtx, dist)
-            pts_reales = esquinas_2d.reshape(-1, 2).astype(np.float32)
-            pts_proy = pts_proyectados.reshape(-1, 2).astype(np.float32)
-        except Exception as e:
-            return False, f"Rechazo Proyección OpenCV ({type(e).__name__}: {e})"
-
-        errores_esquinas = np.linalg.norm(pts_reales - pts_proy, axis=1)
-        mre = float(np.mean(errores_esquinas))
-
-        if mre > self.limite_mre:
-            return False, f"Rechazo MRE: {mre:.1f}px > {self.limite_mre}px"
-
-        if not (self.z_min <= z_val <= self.z_max):
-            return False, f"Rechazo Dimensional: {z_val:.1f}cm"
-
-        if (estado_vuelo in [EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO, EstadoVuelo.EMERGENCIA]
-                and z_ant_val is not None):
-            salto_espacial = abs(z_val - z_ant_val)
-            if salto_espacial > self.salto_max:
-                return False, f"Rechazo Cinemático: Salto de {salto_espacial:.1f}cm"
-
-        return True, f"Validado (MRE: {mre:.1f}px)"
-
-
-# ==========================================
-# 5. FILTRO DE KALMAN CINEMÁTICO (FORMA DE JOSEPH)
-# ==========================================
-class FiltroKalmanCinematico:
-    def __init__(self, dt_inicial, var_pos, var_vel, var_medida, pos_inicial):
-        dt = validar_escalar_real_finito(dt_inicial, "dt_inicial")
-        vp = validar_escalar_real_finito(var_pos, "var_pos")
-        vv = validar_escalar_real_finito(var_vel, "var_vel")
-        vm = validar_escalar_real_finito(var_medida, "var_medida")
-        p0 = validar_escalar_real_finito(pos_inicial, "pos_inicial")
-
-        if dt <= 0.0:
-            raise ValueError("dt_inicial debe ser positivo.")
-        if vp < 0.0 or vv < 0.0:
-            raise ValueError("Las varianzas de proceso no pueden ser negativas.")
-        if vm <= 0.0:
-            raise ValueError("var_medida debe ser estrictamente positiva.")
-        if p0 <= 0.0:
-            raise ValueError("pos_inicial debe ser estrictamente positiva (profundidad).")
-
-        self.dt = dt
-        self.var_pos_base = vp
-        self.var_vel_base = vv
-        self.X = np.array([[p0], [0.0]], dtype=np.float64)
-        self.F = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float64)
-        self.H = np.array([[1.0, 0.0]], dtype=np.float64)
-        self.Q = np.diag([vp * dt, vv * dt])
-        self.R = np.array([[vm]], dtype=np.float64)
-        self.P = np.eye(2, dtype=np.float64)
-        self.I = np.eye(2, dtype=np.float64)
-
-    def reiniciar(self, pos_inicial):
-        p0 = validar_escalar_real_finito(pos_inicial, "pos_inicial_reiniciar")
-        if p0 <= 0.0:
-            raise ValueError("pos_inicial en reinicio debe ser positiva.")
-        self.X = np.array([[p0], [0.0]], dtype=np.float64)
-        self.P = np.eye(2, dtype=np.float64)
-        return self.X[0, 0]
-
-    def _actualizar_modelo_temporal(self, dt_medidas):
-        dt = validar_escalar_real_finito(dt_medidas, "dt_medidas")
-        if dt <= 0.0:
-            raise ValueError("dt_medidas debe ser estrictamente positivo.")
-        if dt >= MAX_DT_CICLO_S:
-            raise ValueError(
-                f"dt_medidas={dt:.3f}s supera el máximo seguro "
-                f"de {MAX_DT_CICLO_S:.3f}s; debe gestionarse como fallo de ciclo."
-            )
-        self.dt = dt
-        self.F = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float64)
-        self.Q = np.diag([self.var_pos_base * dt, self.var_vel_base * dt])
-
-    def actualizar(self, medida, dt_medidas=None):
-        z_val = validar_escalar_real_finito(medida, "medida_kalman")
-        if z_val <= 0.0:
-            raise ValueError("La medida de profundidad Z debe ser positiva.")
-
-        if dt_medidas is not None:
-            self._actualizar_modelo_temporal(dt_medidas)
-
-        # 1. Predicción
-        self.X = self.F @ self.X
-        self.P = self.F @ self.P @ self.F.T + self.Q
-
-        # 2. Corrección
-        Z = np.array([[z_val]], dtype=np.float64)
-        Y = Z - (self.H @ self.X)
-        S = self.H @ self.P @ self.H.T + self.R
-        
-        try:
-            S_inv = np.linalg.inv(S)
-        except np.linalg.LinAlgError:
-            S_inv = np.linalg.pinv(S)
-
-        K = self.P @ self.H.T @ S_inv
-        self.X = self.X + (K @ Y)
-
-        # Actualización por la forma de Joseph y simetrización estricta
-        A = self.I - (K @ self.H)
-        self.P = A @ self.P @ A.T + (K @ self.R @ K.T)
-        self.P = 0.5 * (self.P + self.P.T)
-
-        return self.X[0, 0]
 
 
 def enviar_velocidad_mavlink(vehiculo, vel_x, vel_y, vel_z):
@@ -640,9 +470,12 @@ def despachar_orden_mavlink(transmisor, vehiculo, orden_mavlink, limite_max=MAX_
 # ==========================================
 # 6. CALIBRACIÓN ÓPTICA Y VERIFICACIÓN DE RESOLUCIÓN
 # ==========================================
-def verificar_integridad_calibracion(mtx, dist, resolucion_esperada=RESOLUCION_CALIBRADA,
-                                     verificar_correspondencia_runcam=True):
-    """Comprueba forma, tipo numérico, finitud y correspondencia con la calibración autorizada."""
+def verificar_integridad_calibracion(mtx, dist, resolucion_esperada=RESOLUCION_CALIBRADA):
+    """Comprueba forma, tipo numérico, finitud y plausibilidad de la calibración en uso.
+
+    No la compara con valores escritos en el código: la única calibración autorizada es
+    el .npz cargado con percepcion.cargar_calibracion (D-0, D-4).
+    """
     try:
         if mtx is None or dist is None:
             return False
@@ -665,12 +498,6 @@ def verificar_integridad_calibracion(mtx, dist, resolucion_esperada=RESOLUCION_C
             return False
         if not (0.2 * ancho <= cx <= 0.8 * ancho and 0.2 * alto <= cy <= 0.8 * alto):
             return False
-        if verificar_correspondencia_runcam:
-            if not np.allclose(mtx64, MTX_RUNCAM_CALIBRADA, rtol=1e-3, atol=1e-2):
-                return False
-            if not np.allclose(dist64.reshape(-1), DIST_RUNCAM_CALIBRADA.reshape(-1),
-                               rtol=1e-2, atol=1e-3):
-                return False
         return True
     except (TypeError, ValueError, IndexError):
         return False
@@ -697,47 +524,33 @@ def validar_frame_y_calibracion(frame, cal_matriz_ok, resolucion_esperada=RESOLU
         )
     if cal_matriz_ok is not True:
         return False, "BLOQUEO_SIN_NPZ_VERIFICADO"
-    if not verificar_integridad_calibracion(
-        mtx, dist, resolucion_esperada=resolucion_esperada,
-        verificar_correspondencia_runcam=False
-    ):
+    if not verificar_integridad_calibracion(mtx, dist, resolucion_esperada=resolucion_esperada):
         return False, "BLOQUEO_MATRICES_OPTICAS_NO_VERIFICADAS"
     return True, "OK"
 
 
-def cargar_calibracion_optica(rutas_busqueda=None, exigir_npz=EXIGIR_NPZ_DESDE_DISCO):
+def cargar_calibracion_optica(rutas_busqueda=None):
+    """Carga la calibración con percepcion.cargar_calibracion (D-4). Sin respaldo.
+
+    Devuelve (calibracion: percepcion.Calibracion | None, motivo). Se usa la primera ruta
+    existente; si no es válida, no se prueba otra ni se sustituye por valores por defecto.
+    """
     if rutas_busqueda is None:
         rutas_busqueda = []
         if "__file__" in globals():
             rutas_busqueda.append(
-                os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibracion_runcam.npz")
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), NOMBRE_CALIBRACION)
             )
-        rutas_busqueda.append("calibracion_runcam.npz")
+        rutas_busqueda.append(NOMBRE_CALIBRACION)
 
     for ruta in rutas_busqueda:
         if os.path.exists(ruta):
             try:
-                with np.load(ruta) as data:
-                    mtx = data["mtx"]
-                    dist = data["dist"]
-                if verificar_integridad_calibracion(mtx, dist, verificar_correspondencia_runcam=False):
-                    return mtx, dist, True, True, f"NPZ_ESTRUCTURA_VERIFICADA_SIN_MODIFICAR ({ruta})"
-                else:
-                    return (
-                        MTX_RUNCAM_CALIBRADA.copy(),
-                        DIST_RUNCAM_CALIBRADA.copy(),
-                        False,
-                        False,
-                        f"BLOQUEADO_NPZ_NO_CORRESPONDE ({ruta})"
-                    )
-            except Exception:
-                pass
-
-    mtx_respaldo = MTX_RUNCAM_CALIBRADA.copy()
-    dist_respaldo = DIST_RUNCAM_CALIBRADA.copy()
-    cal_autorizada = (not exigir_npz) and verificar_integridad_calibracion(mtx_respaldo, dist_respaldo)
-    motivo = "RESPALDO_AUTORIZADO" if cal_autorizada else "BLOQUEADO_FALTA_NPZ"
-    return mtx_respaldo, dist_respaldo, False, cal_autorizada, motivo
+                cal = pc.cargar_calibracion(ruta)
+            except ValueError as exc:
+                return None, f"BLOQUEADO_NPZ_INVALIDO ({ruta}: {exc})"
+            return cal, f"NPZ_VERIFICADO ({ruta}; SHA-256 {cal.sha256[:8]}…)"
+    return None, "BLOQUEADO_FALTA_NPZ"
 
 
 # ==========================================
@@ -882,11 +695,18 @@ def verificar_configuracion_ekf_externa(vehiculo, exigir_confirmacion=True):
     try:
         parametros = vehiculo.parameters
         esperados = {
-            "VISO_TYPE": (3.0,),
+            # R-10 (Fase 3, P5): 1 = MAVLink. En Copter-4.5.7, 3 es VOXL(ModalAI) y usa el
+            # controlador de la IntelT265, que realinea guiñada y posición con el AHRS: no
+            # corresponde a una pose NED ya calculada como la de AUD-05.
+            "VISO_TYPE": (1.0,),
             "VISO_POS_X": (0.0,), "VISO_POS_Y": (0.0,), "VISO_POS_Z": (0.0,),
             "EK3_SRC1_POSXY": (6.0,),
             "EK3_SRC1_VELXY": (6.0,),
-            "EK3_SRC1_POSZ": (1.0, 6.0),
+            # A-12 [DEC 03/12/2026]: altura del barómetro (disponible desde el suelo; la
+            # visión solo la daría con el marcador a la vista). Guiñada: brújula (1) o
+            # visión (6), se decide tras probar ambas en SITL (Fase 4): el marcador no se
+            # ve desde el punto de despegue, así que la visión no da guiñada al despegar.
+            "EK3_SRC1_POSZ": (1.0,),
             "EK3_SRC1_VELZ": (6.0,),
             "EK3_SRC1_YAW": (1.0, 6.0),
         }
@@ -1040,9 +860,16 @@ def hay_transicion_guided(modo_anterior, modo_pixhawk):
     return (modo_anterior == "GUIDED") != (modo_pixhawk == "GUIDED")
 
 
-def ejecutar_paso_logico(fsm, kalman, distancia_anterior, modo_anterior, modo_pixhawk,
-                         aruco_valido_en_frame, z_cruda_medida, t_actual, calibracion_valida=True,
-                         dt_medidas=0.033, navegacion_ekf_valida=False):
+def ejecutar_paso_logico(fsm, z_estimada, modo_anterior, modo_pixhawk,
+                         aruco_valido_en_frame, t_actual, calibracion_valida=True,
+                         navegacion_ekf_valida=False):
+    """Decide estado, consigna y orden a partir de la medida del fotograma.
+
+    aruco_valido_en_frame y z_estimada vienen de percepcion.ProcesadorVision (D-4): el
+    filtrado y la validación de la medida no se hacen aquí. z_estimada es la Z filtrada
+    (cm) o None si el filtro no tiene estimación.
+    Devuelve (estado, distancia_filtrada, velocidad_segura, orden_mavlink, transicion).
+    """
     estado_previo = fsm.estado
     fsm.ultimo_evento = None
     # El control exige GUIDED además de la disponibilidad calculada por el llamador.
@@ -1060,7 +887,6 @@ def ejecutar_paso_logico(fsm, kalman, distancia_anterior, modo_anterior, modo_pi
         # incidencia, se enclava.
         fsm.forzar_emergencia(transporte_roto=False, causa=f"SALIDA_DE_GUIDED_A_{modo_pixhawk}")
         aruco_valido_en_frame = False
-        z_cruda_medida = None
     # Entrar en GUIDED, o salir de él fuera de CONTROL_ACTIVO, no reinicia la validación
     # visual: la visión es independiente del modo y reiniciarla cortaba la publicación
     # al EKF y acababa en fallo de transporte (R-02, R-44).
@@ -1071,48 +897,15 @@ def ejecutar_paso_logico(fsm, kalman, distancia_anterior, modo_anterior, modo_pi
 
     estado_actual = fsm.actualizar(aruco_valido_en_frame, t_actual, navegacion_ekf_valida=disponible)
     velocidad_segura = 0.0
+    distancia_filtrada = z_estimada  # solo informativa fuera de CONTROL_ACTIVO
 
-    if estado_actual == EstadoVuelo.BUSQUEDA:
-        distancia_anterior = None
-        distancia_filtrada = kalman.X[0, 0]
-
-    elif estado_actual == EstadoVuelo.VALIDACION:
-        if aruco_valido_en_frame and z_cruda_medida is not None:
-            if fsm.frames_consecutivos == 1:
-                distancia_filtrada = kalman.reiniciar(z_cruda_medida)
-            else:
-                distancia_filtrada = kalman.actualizar(z_cruda_medida, dt_medidas=dt_medidas)
-            distancia_anterior = z_cruda_medida
-        else:
-            distancia_filtrada = kalman.X[0, 0]
-
-    elif estado_actual == EstadoVuelo.CONTROL_ACTIVO:
-        if aruco_valido_en_frame and z_cruda_medida is not None:
-            distancia_anterior = z_cruda_medida
-            distancia_filtrada = kalman.actualizar(z_cruda_medida, dt_medidas=dt_medidas)
-            factor_visibilidad = 1.0
-        else:
-            distancia_filtrada = kalman.X[0, 0]
-            factor_visibilidad = max(0.0, 1.0 - (fsm.tiempo_ciego / fsm.timeout_s))
-
-        error_z = distancia_filtrada - DISTANCIA_OBJETIVO_CM
-        velocidad_comandada = Kp_z * error_z * factor_visibilidad
-        velocidad_segura = max(min(velocidad_comandada, MAX_VELOCIDAD), -MAX_VELOCIDAD)
-
-    elif estado_actual == EstadoVuelo.EMERGENCIA:
-        # Sin control. Si la FSM ha contado la medida, se sigue la distancia para el
-        # filtro de saltos y para publicar navegación; nunca para ordenar movimiento.
-        if (aruco_valido_en_frame and z_cruda_medida is not None
-                and fsm.frames_consecutivos >= 1 and not fsm.en_fallo_transporte_latched):
-            if fsm.frames_consecutivos == 1:
-                distancia_filtrada = kalman.reiniciar(z_cruda_medida)
-            else:
-                distancia_filtrada = kalman.actualizar(z_cruda_medida, dt_medidas=dt_medidas)
-            distancia_anterior = z_cruda_medida
-        else:
-            distancia_anterior = None
-            distancia_filtrada = kalman.X[0, 0]
-        velocidad_segura = 0.0
+    if estado_actual == EstadoVuelo.CONTROL_ACTIVO:
+        # D-1: solo hay consigna con una medida válida en este fotograma. Durante el hueco
+        # tolerado se ordena 0 (frenar y mantenerse), nunca la predicción ni una pose antigua.
+        if aruco_valido_en_frame and z_estimada is not None:
+            error_z = z_estimada - DISTANCIA_OBJETIVO_CM
+            velocidad_comandada = Kp_z * error_z
+            velocidad_segura = max(min(velocidad_comandada, MAX_VELOCIDAD), -MAX_VELOCIDAD)
 
     control_autonomo_autorizado = (
         (modo_pixhawk == "GUIDED")
@@ -1132,34 +925,43 @@ def ejecutar_paso_logico(fsm, kalman, distancia_anterior, modo_anterior, modo_pi
         orden_mavlink = None
 
     transicion_str = f"{estado_previo.name}->{estado_actual.name}" if estado_actual != estado_previo else "-"
-    return estado_actual, distancia_anterior, distancia_filtrada, velocidad_segura, orden_mavlink, transicion_str
+    return estado_actual, distancia_filtrada, velocidad_segura, orden_mavlink, transicion_str
+
+
+def formatear_cm(valor, unidad="cm"):
+    """Texto de registro para una magnitud que puede no existir (filtro sin estimación)."""
+    return f"{valor:6.1f}{unidad}" if valor is not None else f"{'N/D':>6s}{unidad}"
+
+
+def estimacion_actual(procesador):
+    """(z, v) del filtro de percepcion en cm y cm/s, o (None, None) si no hay estimación."""
+    if procesador is None or not procesador.kalman.activo:
+        return None, None
+    return float(procesador.kalman.X[0, 0]), float(procesador.kalman.X[1, 0])
 
 
 def ejecutar_ciclo_control_integrado(
     fsm,
-    kalman,
-    validador,
-    mtx,
-    dist,
-    puntos_3d,
+    procesador,
     frame,
     modo_pixhawk,
     modo_anterior,
     t_actual,
     calibracion_autorizada_ok,
-    distancia_anterior_in,
     dt_medidas_in,
     transmisor_mavlink,
     vehiculo_ref,
-    detector=None,
-    id_objetivo=ID_ARUCO_OBJETIVO,
     rumbo_normal_pared_deg=None,
     offset_camara_cuerpo_m=None,
     origen_ekf_en_pared_m=None,
     publicador_vision=None,
     navegacion_ekf_valida=False,
 ):
-    """Procesa una iteración y registra por separado orden solicitada, parada y resultado de transporte."""
+    """Procesa una iteración y registra por separado orden solicitada, parada y resultado de transporte.
+
+    procesador es un percepcion.ProcesadorVision con la calibración cargada (D-4): detecta,
+    valida (MRE, rango, cinemática con dt real) y filtra. AUD-05 solo usa su resultado.
+    """
     estado_previo_ciclo = fsm.estado
     motivo_rechazo = "OK"
 
@@ -1185,87 +987,41 @@ def ejecutar_ciclo_control_integrado(
         calibracion_valida = False
     else:
         calibracion_valida, motivo_cal_frame = validar_frame_y_calibracion(
-            frame, calibracion_autorizada_ok, mtx=mtx, dist=dist
+            frame, calibracion_autorizada_ok, mtx=procesador.cal.mtx, dist=procesador.cal.dist
         )
         if not calibracion_valida:
             motivo_rechazo = f"RECHAZO_CALIBRACION_OR_FRAME ({motivo_cal_frame})"
 
-    gray = None
-    # En EMERGENCIA sin fallo de transporte se sigue procesando la imagen: no para
-    # controlar, sino para seguir publicando navegación externa validada.
-    if frame is not None and calibracion_valida and not fsm.en_fallo_transporte_latched:
-        try:
-            if not hasattr(frame, "shape") or len(frame.shape) < 2:
-                motivo_rechazo = "FRAME_INVALIDO_SHAPE"
-            else:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        except Exception as e:
-            motivo_rechazo = f"EXCEPCION_CV_CONVERT ({type(e).__name__}: {e})"
-
     aruco_valido = False
     z_cruda = None
     pose_externa_ned = None
-    rvec_valido = None
-    tvec_valido = None
 
-    if gray is not None and calibracion_valida and motivo_rechazo == "OK":
-        try:
-            if detector is None:
-                detector = crear_detector_aruco()
-
-            esq, ids, _ = detector.detectMarkers(gray)
-            esq_2d, _, motivo_sel = seleccionar_marcador_objetivo(esq, ids, id_objetivo)
-
-            if motivo_sel != "OK":
-                motivo_rechazo = motivo_sel
-            elif esq_2d is not None:
-                if (
-                    puntos_3d is None or not isinstance(puntos_3d, np.ndarray) or puntos_3d.shape != (4, 3)
-                    or esq_2d is None or not isinstance(esq_2d, np.ndarray) or esq_2d.size != 8
-                    or not verificar_integridad_calibracion(mtx, dist, verificar_correspondencia_runcam=False)
-                ):
-                    motivo_rechazo = "RECHAZO_SOLVE_PNP_DIMENSIONES_O_CALIBRACION_INVALIDAS"
-                else:
-                    esq_solve = np.asarray(esq_2d, dtype=np.float32).reshape(4, 2)
-                    exito, rvec, tvec = cv2.solvePnP(
-                        np.asarray(puntos_3d, dtype=np.float32), esq_solve,
-                        np.asarray(mtx, dtype=np.float64), np.asarray(dist, dtype=np.float64)
+    # En EMERGENCIA sin fallo de transporte se sigue procesando la imagen: no para
+    # controlar, sino para seguir publicando navegación externa validada.
+    if calibracion_valida and not fsm.en_fallo_transporte_latched:
+        r = procesador.procesar(frame, t_actual)  # no lanza: rechaza con motivo
+        motivo_rechazo = r.motivo
+        if r.valida:
+            try:
+                if (rumbo_normal_pared_deg is not None and offset_camara_cuerpo_m is not None
+                        and origen_ekf_en_pared_m is not None):
+                    pose_externa_ned = calcular_pose_externa_ned(
+                        r.rvec, np.array([r.x, r.y, r.z], dtype=np.float64),
+                        rumbo_normal_pared_deg, offset_camara_cuerpo_m, origen_ekf_en_pared_m
                     )
-                    if not exito or rvec is None or tvec is None:
-                        motivo_rechazo = "RECHAZO_SOLVE_PNP_FAIL"
-                    else:
-                        z_candidata = float(tvec.flatten()[2])
-                        ok_aud, motivo_aud = validador.auditar(
-                            z_candidata, distancia_anterior_in, puntos_3d, esq_solve,
-                            rvec, tvec, mtx, dist, fsm.estado
-                        )
-                        if ok_aud:
-                            try:
-                                if (rumbo_normal_pared_deg is not None and offset_camara_cuerpo_m is not None
-                                        and origen_ekf_en_pared_m is not None):
-                                    pose_externa_ned = calcular_pose_externa_ned(
-                                        rvec, tvec, rumbo_normal_pared_deg, offset_camara_cuerpo_m,
-                                        origen_ekf_en_pared_m
-                                    )
-                                aruco_valido = True
-                                z_cruda = z_candidata
-                                rvec_valido = rvec
-                                tvec_valido = tvec
-                                motivo_rechazo = motivo_aud
-                            except Exception as exc_pose:
-                                motivo_rechazo = f"RECHAZO_POSE_EXTERNA ({type(exc_pose).__name__}: {exc_pose})"
-                        else:
-                            motivo_rechazo = motivo_aud
-        except Exception as e:
-            motivo_rechazo = f"EXCEPCION_VISION_ARUCO ({type(e).__name__}: {e})"
+                aruco_valido = True
+                z_cruda = r.z
+                motivo_rechazo = f"OK (MRE: {r.mre:.1f}px)"
+            except Exception as exc_pose:
+                motivo_rechazo = f"RECHAZO_POSE_EXTERNA ({type(exc_pose).__name__}: {exc_pose})"
 
-    estado_actual, dist_ant_out, dist_filt, vel_seg, orden_mav_solicitada, trans_str = ejecutar_paso_logico(
-        fsm=fsm, kalman=kalman, distancia_anterior=distancia_anterior_in,
+    z_estimada, v_estimada = estimacion_actual(procesador)
+
+    estado_actual, dist_filt, vel_seg, orden_mav_solicitada, trans_str = ejecutar_paso_logico(
+        fsm=fsm, z_estimada=z_estimada,
         modo_anterior=modo_anterior, modo_pixhawk=modo_pixhawk,
-        aruco_valido_en_frame=aruco_valido, z_cruda_medida=z_cruda,
+        aruco_valido_en_frame=aruco_valido,
         t_actual=t_actual, calibracion_valida=calibracion_valida,
-        dt_medidas=(min(max(dt_ciclo, 0.001), MAX_DT_CICLO_S - EPSILON_TIEMPO_S)
-                    if dt_valido else 0.033),
         navegacion_ekf_valida=navegacion_ekf_valida
     )
 
@@ -1279,9 +1035,12 @@ def ejecutar_ciclo_control_integrado(
         and not fsm.en_fallo_transporte_latched
         and fsm.estado in (EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO, EstadoVuelo.EMERGENCIA)
     )
-    if publicador_vision is not None and not publicacion_habilitada:
+    if publicador_vision is not None and not publicacion_habilitada and not fsm.en_hueco_vision:
         # Sin publicación en este ciclo: el historial se reinicia para que la reanudación
         # no derive velocidad a través del hueco ni cuente poses antiguas.
+        # D-1: en el hueco tolerado de CONTROL_ACTIVO se conserva (no se publica nada en
+        # el hueco; al volver la medida real se publica sin exigir 10 nuevas, y el propio
+        # publicador reinicia el historial si el hueco supera TIMEOUT_POSE_EXTERNA_S).
         publicador_vision.invalidar_historial()
     if publicador_vision is not None and publicacion_habilitada:
         try:
@@ -1328,7 +1087,6 @@ def ejecutar_ciclo_control_integrado(
         estado_actual = fsm.estado
         vel_seg = 0.0
         orden_mav_efectiva = 0.0 if modo_pixhawk == "GUIDED" else None
-        dist_ant_out = None
         trans_str = (
             f"{estado_previo_ciclo.name}->{estado_actual.name}"
             if estado_actual != estado_previo_ciclo else "-"
@@ -1350,8 +1108,6 @@ def ejecutar_ciclo_control_integrado(
         vel_seg = 0.0
         if modo_pixhawk == "GUIDED":
             orden_mav_efectiva = 0.0
-        if fsm.en_fallo_transporte_latched:
-            dist_ant_out = None
         trans_str = (
             f"{estado_previo_ciclo.name}->{EstadoVuelo.EMERGENCIA.name}"
             if estado_previo_ciclo != EstadoVuelo.EMERGENCIA else "-"
@@ -1359,7 +1115,6 @@ def ejecutar_ciclo_control_integrado(
 
     return {
         "estado_final": estado_actual,
-        "distancia_anterior": dist_ant_out,
         "distancia_filtrada": dist_filt,
         "velocidad_segura": vel_seg,
         "orden_mavlink": orden_mav_efectiva,
@@ -1370,6 +1125,8 @@ def ejecutar_ciclo_control_integrado(
         "ok_compensacion": ok_compensacion,
         "estado_compensacion": estado_compensacion,
         "z_candidata": z_cruda,
+        "z_estimada": z_estimada,
+        "v_estimada": v_estimada,
         "motivo_rechazo": motivo_rechazo,
         "pose_externa_ned": pose_externa_ned,
         "estado_vision_tx": estado_vision_tx,
@@ -1387,94 +1144,97 @@ def ejecutar_pruebas_unitarias():
     print("EJECUTANDO BATERÍA DE PRUEBAS AUTOMATIZADAS - AUD-05 v5.22")
     print("=" * 80)
 
-    mtx_t = MTX_RUNCAM_CALIBRADA.astype(np.float32)
-    dist_t = DIST_RUNCAM_CALIBRADA.astype(np.float32)
-    pts_3d = np.array([
-        [-LADO_REAL_CM / 2,  LADO_REAL_CM / 2, 0],
-        [ LADO_REAL_CM / 2,  LADO_REAL_CM / 2, 0],
-        [ LADO_REAL_CM / 2, -LADO_REAL_CM / 2, 0],
-        [-LADO_REAL_CM / 2, -LADO_REAL_CM / 2, 0]
-    ], dtype=np.float32)
+    # D-4: las pruebas usan la calibración oficial (.npz) y percepcion.ProcesadorVision.
+    cal_t = pc.cargar_calibracion(os.path.join(os.path.dirname(os.path.abspath(__file__)), NOMBRE_CALIBRACION))
+    mtx_t, dist_t = cal_t.mtx, cal_t.dist
+    pts_3d = pc.puntos_marcador(LADO_REAL_CM)
+    R_frontal, _ = cv2.Rodrigues(np.diag([1.0, -1.0, -1.0]))
+    # Fondo gris 128, como en test_percepcion.py: un fotograma negro es PERDIDA_VIDEO (D-2).
+    FRAME_T = np.full((480, 640, 3), 128, dtype=np.uint8)
+
+    class DetectorZ:
+        """Detector sintético: marcador frontal a la distancia z (None = sin marcador).
+        deformacion_px desplaza una esquina para provocar un MRE alto."""
+        def __init__(self, id_marcador=ID_ARUCO_OBJETIVO):
+            self.z = 100.0
+            self.deformacion_px = 0.0
+            self.id_marcador = id_marcador
+        def detectMarkers(self, gray):
+            if self.z is None:
+                return [], None, []
+            pts, _ = cv2.projectPoints(pts_3d, R_frontal.astype(np.float32),
+                                       np.array([[0.0], [0.0], [self.z]], dtype=np.float32), mtx_t, dist_t)
+            esq = pts.reshape(1, 4, 2).astype(np.float32)
+            esq[0, 0, 0] += self.deformacion_px
+            return [esq], np.array([[self.id_marcador]], dtype=np.int32), []
 
     def nuevo_contexto():
-        return (
-            FSM_Seguridad(),
-            ValidadorVisual(),
-            FiltroKalmanCinematico(0.033, 0.1, 0.05, 8.0, 120.0)
-        )
+        """(FSM de AUD-05, ProcesadorVision de percepcion con detector sintético)."""
+        return FSM_Seguridad(), pc.ProcesadorVision(cal_t, detector=DetectorZ())
 
-    def paso_sim(fsm, val, kal, dist_ant, modo_ant, modo_pix, ret_cam, z_sim, ruido_px, t_now, cal_ok=True, dt_medidas=0.033, nav=True):
+    def paso_sim(fsm, proc, modo_ant, modo_pix, ret_cam, z_sim, deformacion_px, t_now, cal_ok=True, nav=True):
         if not ret_cam:
             est = fsm.forzar_emergencia(transporte_roto=False, causa="FALLO_CAMARA")
             ord_m = 0.0 if modo_pix == "GUIDED" else None
-            return est, None, kal.X[0, 0], 0.0, ord_m, "FALLO_CAMARA", modo_pix
+            return est, estimacion_actual(proc)[0], 0.0, ord_m, "FALLO_CAMARA", modo_pix
         valido = False
-        z_valida = None
-        motivo = "ArUco NO detectado"
-        # Los cambios de modo ya no reinician la validación visual.
-        estado_efectivo = fsm.estado
-        if z_sim is not None and cal_ok:
-            rvec = np.zeros((3, 1), dtype=np.float32)
-            tvec = np.array([[0.0], [0.0], [float(z_sim)]], dtype=np.float32)
-            pts, _ = cv2.projectPoints(pts_3d, rvec, tvec, mtx_t, dist_t)
-            esq = pts.reshape(-1, 2).astype(np.float32)
-            if ruido_px > 0.0:
-                esq[:, 0] += ruido_px
-            ref = (dist_ant if estado_efectivo in [EstadoVuelo.VALIDACION, EstadoVuelo.CONTROL_ACTIVO,
-                                                    EstadoVuelo.EMERGENCIA] else None)
-            ok, motivo = val.auditar(float(z_sim), ref, pts_3d, esq, rvec, tvec, mtx_t, dist_t, estado_efectivo)
-            if ok:
-                valido = True
-                z_valida = float(z_sim)
-        est, dist_ant, z_f, v_seg, ord_m, _ = ejecutar_paso_logico(
-            fsm, kal, dist_ant, modo_ant, modo_pix, valido, z_valida, t_now, calibracion_valida=cal_ok,
-            dt_medidas=dt_medidas, navegacion_ekf_valida=nav
+        motivo = "SIN_PROCESAR (calibración no válida)"
+        if cal_ok:
+            proc.detector.z = z_sim
+            proc.detector.deformacion_px = deformacion_px
+            r = proc.procesar(FRAME_T, t_now)
+            valido, motivo = r.valida, r.motivo
+        est, z_f, v_seg, ord_m, _ = ejecutar_paso_logico(
+            fsm, estimacion_actual(proc)[0], modo_ant, modo_pix, valido, t_now, calibracion_valida=cal_ok,
+            navegacion_ekf_valida=nav
         )
-        return est, dist_ant, z_f, v_seg, ord_m, motivo, modo_pix
+        return est, z_f, v_seg, ord_m, motivo, modo_pix
 
     def ut_01():
-        fsm, val, kal = nuevo_contexto()
-        lanzo_error = False
-        try:
-            kal.actualizar(None)
-        except (ValueError, TypeError):
-            lanzo_error = True
-        assert lanzo_error, "UT-01a"
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, z_f, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, z_f, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         z_ref = z_f
         t += 0.033
-        est, dist_ant, z_ciego, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.033)
-        assert est == EstadoVuelo.EMERGENCIA and z_ciego == z_ref, "UT-01b"
-        assert ord_m == 0.0
-        return "UT-01 [Aislada]: None no actualiza Kalman y pérdida en control enclava seguridad"
+        est, z_ciego, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
+        # Sin medida el filtro de percepcion solo predice (velocidad ~0): no se inventa Z.
+        # D-1: hueco tolerado, se sigue en control con orden 0.
+        assert est == EstadoVuelo.CONTROL_ACTIVO and fsm.en_hueco_vision, "UT-01b"
+        assert abs(z_ciego - z_ref) < 0.5 and ord_m == 0.0, ("UT-01c", z_ciego, z_ref, ord_m)
+        while est == EstadoVuelo.CONTROL_ACTIVO:
+            t += 0.033
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
+        assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "UT-01d"
+        assert fsm.causa_emergencia.startswith("PERDIDA_VISION_EN_CONTROL"), fsm.causa_emergencia
+        return "UT-01 [Aislada]: sin marcador no hay corrección del filtro; hueco con orden 0 y EMERGENCIA al agotar 0,5 s"
 
     def ut_02():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
-        t += 0.033
-        est, dist_ant, _, _, ord_m, mot, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.033)
+            est, _, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
+        for _ in range(16):   # 16 x 33 ms > 0,5 s sin marcador (D-1 agotada)
+            t += 0.033
+            est, _, _, ord_m, mot, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "UT-02"
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "UT-02b"
         return "UT-02 [Aislada]: La visión no recupera automáticamente un estado de seguridad enclavado"
 
     def ut_03():
-        fsm, val, kal = nuevo_contexto()
-        est, dist_ant, _, _, _, _, modo_ant = paso_sim(fsm, val, kal, None, "GUIDED", "GUIDED", True, 90.0, 0.0, 1.0, dt_medidas=0.033)
+        fsm, proc = nuevo_contexto()
+        est, _, _, _, _, modo_ant = paso_sim(fsm, proc, "GUIDED", "GUIDED", True, 90.0, 0.0, 1.0)
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 1, "UT-03a"
-        est, dist_ant, _, _, _, mot, _ = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 180.0, 0.0, 1.033, dt_medidas=0.033)
-        assert est == EstadoVuelo.BUSQUEDA and "Rechazo Cinemático" in mot, "UT-03b"
-        return "UT-03 [Aislada]: Rechazo de salto cinemático (> 40 cm) durante VALIDACION"
+        est, _, _, _, mot, _ = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 180.0, 0.0, 1.033)
+        assert est == EstadoVuelo.BUSQUEDA and "RECHAZO_CINEMATICO" in mot, ("UT-03b", mot)
+        return "UT-03 [Aislada]: Rechazo de salto cinemático (> 1200 cm/s·dt, 40 cm a 30 FPS) durante VALIDACION"
 
     def ut_04():
-        fsm, _, _ = nuevo_contexto()
+        fsm, proc = nuevo_contexto()
         fsm.forzar_emergencia()
         rearme_ok = fsm.rearmar_sistema_supervisado(autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True, modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True)
         assert rearme_ok is True, "UT-04-rearme: rearme válido rechazado"
@@ -1485,106 +1245,112 @@ def ejecutar_pruebas_unitarias():
         return "UT-04 [Aislada]: Memoria de emergencia y transición a BUSQUEDA ante frame inválido post-rearme"
 
     def ut_05():
-        fsm, val, kal = nuevo_contexto()
-        kal.X[1, 0] = 30.0
-        est, _, _, _, _, _, _ = paso_sim(fsm, val, kal, None, "GUIDED", "GUIDED", True, 95.0, 0.0, 1.0, dt_medidas=0.033)
-        assert est == EstadoVuelo.VALIDACION and kal.X[1, 0] == 0.0 and np.allclose(kal.P, np.eye(2)), "UT-05"
-        return "UT-05 [Aislada]: Limpieza de velocidad residual X[1,0]=0.0 y P=I en frame 1/10"
+        fsm, proc = nuevo_contexto()
+        proc.kalman.reiniciar(150.0)
+        proc.kalman.X[1, 0] = 30.0   # velocidad residual de una referencia anterior
+        est, _, _, _, _, _ = paso_sim(fsm, proc, "GUIDED", "GUIDED", True, 95.0, 0.0, 1.0)
+        assert est == EstadoVuelo.VALIDACION and proc.kalman.X[1, 0] == 0.0, "UT-05a"
+        assert abs(proc.kalman.X[0, 0] - 95.0) < 0.5, "UT-05b: el filtro no se reinició con la medida"
+        return "UT-05 [Aislada]: en el fotograma 1/10 el filtro se reinicia con la medida y velocidad 0"
 
     def ut_06():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "ALT_HOLD", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "ALT_HOLD", 0.0
         for _ in range(100):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, None, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "ALT_HOLD", True, None, 0.0, t)
             assert est == EstadoVuelo.BUSQUEDA and ord_m is None, "UT-06"
         return "UT-06 [Aislada]: 100 fotogramas sin ArUco en BUSQUEDA sin entrar en EMERGENCIA"
 
     def ut_07():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(9):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 9 and ord_m is None, "UT-07a"
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.033)
-        assert est == EstadoVuelo.BUSQUEDA and dist_ant is None and ord_m is None, "UT-07b"
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
+        assert est == EstadoVuelo.BUSQUEDA and proc.z_anterior is None and ord_m is None, "UT-07b"
         for _ in range(9):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 9 and ord_m is None, "UT-07c"
         t += 0.400
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.400)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 1 and ord_m is None, "UT-07d"
         return "UT-07 [Aislada]: Secuencia 9+1+9 y reinicio si dt > 0.25 s durante VALIDACION"
 
     def ut_08():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "ALT_HOLD", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "ALT_HOLD", 0.0
         for _ in range(15):
             t += 0.033
-            est, dist_ant, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
         # Aun con disponibilidad declarada, sin GUIDED no hay CONTROL_ACTIVO ni orden.
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == FRAMES_VALIDACION_REQ, "UT-08a"
         assert v_s == 0.0 and ord_m is None, "UT-08b"
         return "UT-08 [Aislada]: En ALT_HOLD la validación se completa pero no se alcanza CONTROL_ACTIVO ni se ordena"
 
     def ut_09():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, z_f, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, z_f, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         z_antes = z_f
-        v_prev = ord_m
+        assert ord_m > 0.0, "UT-09 previa: a 100 cm la consigna es positiva"
         t += 0.033
-        est, dist_ant, z_f, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.033)
-        assert est == EstadoVuelo.EMERGENCIA and z_f == z_antes and ord_m == 0.0, "UT-09"
+        est, z_f, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
+        # D-1: en el hueco no se ordena con la pose/predicción (que seguiría dando +0,30): 0.
+        assert est == EstadoVuelo.CONTROL_ACTIVO and abs(z_f - z_antes) < 0.5 and ord_m == 0.0, "UT-09"
         return "UT-09 [Aislada]: Pérdida visual durante control no reutiliza pose antigua para ordenar movimiento"
 
     def ut_10():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 1.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 1.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         t_ref = t
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t_ref + 0.490, dt_medidas=0.490)
-        assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0 and dist_ant is None, "UT-10a"
-        return "UT-10 [Aislada]: Transición inmediata a EMERGENCIA en la primera pérdida de visión en CONTROL_ACTIVO"
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t_ref + 0.490)
+        assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m == 0.0, "UT-10a: 0,49 s debe tolerarse"
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t_ref + 0.500)
+        assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "UT-10b: 0,50 s debe enclavar"
+        assert fsm.causa_emergencia.startswith("PERDIDA_VISION_EN_CONTROL"), fsm.causa_emergencia
+        return "UT-10 [D-1]: límite de 0,5 s: 0,49 s sin visión se tolera con orden 0; 0,50 s enclava PERDIDA_VISION_EN_CONTROL"
 
     def ut_11():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         t += 0.550
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.550)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "UT-11 previa"
         fsm.rearmar_sistema_supervisado(autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True, modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True)
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 95.0, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 95.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 1 and ord_m is None, "UT-11a"
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
         assert est == EstadoVuelo.BUSQUEDA and ord_m is None, "UT-11b: Retorno a BUSQUEDA ante frame inválido post-rearme"
         return "UT-11 [Aislada]: En EMERGENCIA, rearme y 1 válido + 1 inválido regresa a BUSQUEDA"
 
     def ut_12():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         t += 0.550
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, None, 0.0, t, dt_medidas=0.550)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, None, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA, "UT-12 previa"
         fsm.rearmar_sistema_supervisado(autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True, modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True)
         for i in range(1, 11):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 95.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 95.0, 0.0, t)
             if i < 10:
                 assert est == EstadoVuelo.VALIDACION and ord_m is None, f"UT-12 frame {i}"
             else:
@@ -1592,35 +1358,39 @@ def ejecutar_pruebas_unitarias():
         return "UT-12 [Aislada]: Revalidación de 10 fotogramas consecutivos tras rearme supervisado"
 
     def ut_13():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, z_f, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 95.0, 0.0, t, dt_medidas=0.033)
+            est, z_f, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 95.0, 0.0, t)
         z_ref = z_f
         t += 0.033
-        est, dist_ant, z_f, _, ord_m, mot, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 220.0, 0.0, t, dt_medidas=0.033)
-        assert "Rechazo Cinemático" in mot and z_f == z_ref and dist_ant is None, "UT-13a"
-        assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "UT-13b"
+        est, z_f, _, ord_m, mot, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 220.0, 0.0, t)
+        assert "RECHAZO_CINEMATICO" in mot and abs(z_f - z_ref) < 0.5, ("UT-13a", mot, z_f, z_ref)
+        # D-1: un outlier en control es un fotograma no válido más: orden 0, sin enclavar.
+        assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m == 0.0 and not fsm.en_emergencia_latched, "UT-13b"
         # Un outlier de reproyección en VALIDACION no debe actualizar el Kalman.
-        fsm2, val2, kal2 = nuevo_contexto()
-        dist2, modo2, t2 = None, "GUIDED", 0.0
+        fsm2, proc2 = nuevo_contexto()
+        modo2, t2 = "GUIDED", 0.0
         t2 += 0.033
-        _, dist2, z2, _, _, _, modo2 = paso_sim(fsm2, val2, kal2, dist2, modo2, "GUIDED", True, 95.0, 0.0, t2, dt_medidas=0.033)
+        _, z2, _, _, _, modo2 = paso_sim(fsm2, proc2, modo2, "GUIDED", True, 95.0, 0.0, t2)
         z2_ref = z2
         t2 += 0.033
-        est2, dist2, z2, _, _, mot2, modo2 = paso_sim(fsm2, val2, kal2, dist2, modo2, "GUIDED", True, 95.0, 12.0, t2, dt_medidas=0.033)
-        assert "Rechazo MRE" in mot2 and z2 == z2_ref, "UT-13c"
-        return "UT-13 [Aislada]: Outliers no actualizan Kalman; outlier en control lleva a seguridad"
+        est2, z2, _, _, mot2, modo2 = paso_sim(fsm2, proc2, modo2, "GUIDED", True, 95.0, 40.0, t2)
+        # En percepcion, un rechazo en VALIDACION descarta la referencia entera (filtro
+        # incluido): el outlier no entra en el filtro y no queda una Z que usar.
+        assert "RECHAZO_MRE" in mot2 and z2_ref is not None and z2 is None, ("UT-13c", mot2, z2, z2_ref)
+        assert est2 == EstadoVuelo.BUSQUEDA, "UT-13d"
+        return "UT-13 [Aislada]: Outliers no actualizan Kalman; outlier en control cuenta como hueco (orden 0)"
 
     def ut_14():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         t += 0.033
-        est, dist_ant, _, _, ord_m, mot, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", False, None, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m, mot, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", False, None, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0 and mot == "FALLO_CAMARA", "UT-14"
         return (
             "UT-14 [Aislada]: simulación de fallo de cámara en paso_sim; "
@@ -1628,43 +1398,35 @@ def ejecutar_pruebas_unitarias():
         )
 
     def ut_15():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, _, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, _, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.CONTROL_ACTIVO, "UT-15 setup"
         
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and not fsm.en_emergencia_latched and ord_m is None, "UT-15d"
         assert fsm.ultimo_evento and "INTERVENCION_PILOTO" in fsm.ultimo_evento, "UT-15d-evento"
         for _ in range(5):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "STABILIZE", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "STABILIZE", True, 100.0, 0.0, t)
             assert est == EstadoVuelo.VALIDACION and ord_m is None, "UT-15e"
         # Nueva selección de GUIDED por el piloto con visión validada y disponibilidad: control.
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m is not None and ord_m > 0.0, "UT-15f"
         return "UT-15 [Aislada]: GUIDED->ALT_HOLD/STABILIZE retira el control sin emergencia; nueva selección de GUIDED lo reanuda"
 
     def ut_15f():
         """Integra visión sintética válida con fallo al enviar una orden no nula."""
-        fsm_t, val_t, kal_t = nuevo_contexto()
+        fsm_t, proc_t = nuevo_contexto()
         t_now = time.monotonic()
         fsm_t.estado = EstadoVuelo.CONTROL_ACTIVO
         fsm_t.frames_consecutivos = FRAMES_VALIDACION_REQ
         fsm_t.ultimo_tiempo_visto = t_now - 0.033
-        pts_img, _ = cv2.projectPoints(
-            pts_3d, np.zeros((3, 1), dtype=np.float32),
-            np.array([[0.0], [0.0], [100.0]], dtype=np.float32), mtx_t, dist_t
-        )
-        esquinas_sinteticas = pts_img.reshape(1, 4, 2).astype(np.float32)
-
-        class DetectorSintetico:
-            def detectMarkers(self, gray):
-                return [esquinas_sinteticas], np.array([[7]], dtype=np.int32), []
+        proc_t.detector.z = 100.0
 
         llamadas = []
         def mock_transmisor_roto(veh, vx, vy, vz):
@@ -1674,14 +1436,11 @@ def ejecutar_pruebas_unitarias():
             return True  # La compensación cero sí se acepta en el mock; no simula parada física.
 
         resultado = ejecutar_ciclo_control_integrado(
-            fsm=fsm_t, kalman=kal_t, validador=val_t,
-            mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA,
-            puntos_3d=pts_3d, frame=np.zeros((480, 640, 3), dtype=np.uint8),
+            fsm=fsm_t, procesador=proc_t, frame=FRAME_T,
             modo_pixhawk="GUIDED", modo_anterior="GUIDED", t_actual=t_now,
-            calibracion_autorizada_ok=True, distancia_anterior_in=100.0,
+            calibracion_autorizada_ok=True,
             dt_medidas_in=0.033, transmisor_mavlink=mock_transmisor_roto,
-            vehiculo_ref=None, detector=DetectorSintetico(), id_objetivo=7,
-            navegacion_ekf_valida=True,
+            vehiculo_ref=None, navegacion_ekf_valida=True,
         )
         assert resultado["z_candidata"] is not None, "UT-15f-a: no se ejercitó la cadena visual"
         assert resultado["orden_mavlink_solicitada"] is not None
@@ -1761,7 +1520,7 @@ def ejecutar_pruebas_unitarias():
         return "UT-cierre-recursos: excepciones simuladas reportadas y cierre continúa"
 
     def ut_pasarela_bloquea_movimiento_enclavado():
-        fsm_t, _, _ = nuevo_contexto()
+        fsm_t, proc_t = nuevo_contexto()
         fsm_t.forzar_emergencia(transporte_roto=True)
         llamadas = []
         def tx_mock(veh, vx, vy, vz):
@@ -1774,7 +1533,7 @@ def ejecutar_pruebas_unitarias():
         return "UT-enclavamiento-pasarela: bloquea movimiento no nulo y permite solo orden cero"
 
     def ut_rearme_no_borra_fallo_transporte():
-        fsm_t, _, _ = nuevo_contexto()
+        fsm_t, proc_t = nuevo_contexto()
         fsm_t.forzar_emergencia(transporte_roto=True)
         ok = fsm_t.rearmar_sistema_supervisado(
             autorizacion_operador=True, enlace_verificado=True,
@@ -1786,7 +1545,7 @@ def ejecutar_pruebas_unitarias():
         return "UT-rearme-transporte: fallo de transporte exige reinicio/reconexión supervisados"
 
     def ut_rearme_negativo():
-        fsm, _, _ = nuevo_contexto()
+        fsm, proc = nuevo_contexto()
         fsm.forzar_emergencia(transporte_roto=True)
         rearmado_fallido = fsm.rearmar_sistema_supervisado(
             autorizacion_operador=False,
@@ -1801,115 +1560,110 @@ def ejecutar_pruebas_unitarias():
         return "UT-rearme-negativo [Aislada]: Rechazo de rearme sin autorización explícita"
 
     def ut_seleccion_id_objetivo():
-        esquinas = [
-            np.full((1, 4, 2), 10.0, dtype=np.float32),
-            np.full((1, 4, 2), 20.0, dtype=np.float32),
-        ]
-        ids = np.array([[3], [7]], dtype=np.int32)
-        seleccion, indice, motivo = seleccionar_marcador_objetivo(
-            esquinas, ids, 7
-        )
-        assert motivo == "OK"
-        assert indice == 1
-        assert np.all(seleccion == 20.0)
-        seleccion, indice, motivo = seleccionar_marcador_objetivo(
-            esquinas, ids, 9
-        )
-        assert seleccion is None
-        assert indice is None
-        assert "ID_OBJETIVO_NO_DETECTADO" in motivo
-        return "Selección determinista del ID ArUco objetivo"
+        # Con el ID 3 delante de la cámara, la cadena de percepcion no lo acepta (objetivo 0).
+        fsm, proc = nuevo_contexto()
+        proc.detector.id_marcador = 3
+        _, _, _, _, motivo, _ = paso_sim(fsm, proc, "GUIDED", "GUIDED", True, 100.0, 0.0, 1.0)
+        assert "ID_OBJETIVO_NO_DETECTADO" in motivo and fsm.frames_consecutivos == 0, motivo
+        proc.detector.id_marcador = ID_ARUCO_OBJETIVO
+        _, _, _, _, motivo, _ = paso_sim(fsm, proc, "GUIDED", "GUIDED", True, 100.0, 0.0, 1.033)
+        assert motivo == "OK" and fsm.frames_consecutivos == 1, motivo
+        return "Selección del ID ArUco objetivo a través de percepcion (otro ID no cuenta como visión)"
 
     def ut_integridad_calibracion_y_dt():
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        ok, motivo = validar_frame_y_calibracion(
-            frame, True, mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA
-        )
+        ok, motivo = validar_frame_y_calibracion(FRAME_T, True, mtx=mtx_t, dist=dist_t)
         assert ok and motivo == "OK"
-        mtx_distinta = MTX_RUNCAM_CALIBRADA.copy()
+        mtx_distinta = mtx_t.copy()
         mtx_distinta[0, 0] += 25.0
-        ok, motivo = validar_frame_y_calibracion(
-            frame, True, mtx=mtx_distinta, dist=DIST_RUNCAM_CALIBRADA
-        )
-        assert ok and motivo == "OK", "Una calibración local válida no debe compararse ni sustituirse por matrices embebidas"
-        _, _, kal = nuevo_contexto()
-        fallo_dt = False
-        try:
-            kal.actualizar(100.0, dt_medidas=0.75)
-        except ValueError:
-            fallo_dt = True
-        assert fallo_dt, "Debe rechazarse dt largo en el filtro Kalman"
-        fallo_dt_limite = False
-        try:
-            kal.actualizar(100.0, dt_medidas=MAX_DT_CICLO_S)
-        except ValueError:
-            fallo_dt_limite = True
-        assert fallo_dt_limite, "Debe rechazarse dt exactamente igual al límite seguro"
-        return "UT-integridad [Aislada]: matrices ópticas reales y dt >= límite rechazados"
+        ok, motivo = validar_frame_y_calibracion(FRAME_T, True, mtx=mtx_distinta, dist=dist_t)
+        assert ok and motivo == "OK", "Una calibración válida no se compara con matrices embebidas"
+        mtx_nan = mtx_t.copy()
+        mtx_nan[0, 0] = np.nan
+        ok, motivo = validar_frame_y_calibracion(FRAME_T, True, mtx=mtx_nan, dist=dist_t)
+        assert not ok and "MATRICES" in motivo, motivo
+        _, proc = nuevo_contexto()
+        proc.kalman.reiniciar(100.0)
+        for dt in (0.75, MAX_DT_CICLO_S):
+            fallo_dt = False
+            try:
+                proc.kalman.predecir(dt)
+            except ValueError:
+                fallo_dt = True
+            assert fallo_dt, f"Debe rechazarse dt={dt} (>= límite) en el filtro"
+        return "UT-integridad [Aislada]: matrices no finitas y dt >= límite del filtro rechazados"
 
     def ut_16():
-        _, _, npz_disco, cal_aut, _ = cargar_calibracion_optica(
-            rutas_busqueda=["ruta_inexistente_aud05.npz"], exigir_npz=True)
-        assert (not npz_disco) and (not cal_aut), "UT-16a"
+        cal, motivo = cargar_calibracion_optica(rutas_busqueda=["ruta_inexistente_aud05.npz"])
+        assert cal is None and motivo == "BLOQUEADO_FALTA_NPZ", "UT-16a"
         with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
             ruta_tmp = tmp.name
         try:
             mtx_falsa = np.array([[np.nan, 0.0, 320.0], [0.0, 500.0, 240.0], [0.0, 0.0, 1.0]])
-            np.savez(ruta_tmp, mtx=mtx_falsa, dist=DIST_RUNCAM_CALIBRADA)
-            _, _, _, cal_falsa, _ = cargar_calibracion_optica(rutas_busqueda=[ruta_tmp], exigir_npz=True)
-            assert not cal_falsa, "UT-16b"
+            np.savez(ruta_tmp, mtx=mtx_falsa, dist=dist_t)
+            cal, motivo = cargar_calibracion_optica(rutas_busqueda=[ruta_tmp])
+            assert cal is None and "BLOQUEADO_NPZ_INVALIDO" in motivo, ("UT-16b", motivo)
 
-            mtx_local = MTX_RUNCAM_CALIBRADA.copy()
-            mtx_local[0, 0] += 5.0  # Calibración local distinta pero estructuralmente válida.
-            np.savez(ruta_tmp, mtx=mtx_local, dist=DIST_RUNCAM_CALIBRADA)
-            mtx_cargada, _, npz_ok, cal_ok, _ = cargar_calibracion_optica(rutas_busqueda=[ruta_tmp], exigir_npz=True)
-            assert npz_ok and cal_ok and abs(float(mtx_cargada[0, 0]) - float(mtx_local[0, 0])) < 1e-9, "UT-16c"
+            mtx_local = mtx_t.copy()
+            mtx_local[0, 0] += 5.0  # Calibración distinta pero estructuralmente válida.
+            np.savez(ruta_tmp, mtx=mtx_local, dist=dist_t)
+            cal, _ = cargar_calibracion_optica(rutas_busqueda=[ruta_tmp])
+            assert cal is not None and abs(float(cal.mtx[0, 0]) - float(mtx_local[0, 0])) < 1e-9, "UT-16c"
         finally:
             if os.path.exists(ruta_tmp):
                 os.remove(ruta_tmp)
+        cal, motivo = cargar_calibracion_optica()
+        assert cal is not None and cal.sha256.startswith("fa1d5267"), ("UT-16e: no es la calibración D-0", motivo)
         frame_720p = np.zeros((720, 1280, 3), dtype=np.uint8)
-        ok_720, _ = validar_frame_y_calibracion(frame_720p, True)
+        ok_720, _ = validar_frame_y_calibracion(frame_720p, True, mtx=mtx_t, dist=dist_t)
         assert not ok_720, "UT-16d"
-        return "UT-16 [Aislada]: Política estricta de .npz y resolución 640x480"
+        return "UT-16 [Aislada]: .npz obligatorio sin respaldo, calibración oficial D-0 y resolución 640x480"
 
     def ut_17():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = None, "GUIDED", 0.0
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = "GUIDED", 0.0
         for _ in range(10):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m > 0.0, "UT-17 previa"
         t += 0.600
-        est, dist_ant, _, _, ord_m_bloqueo, _, modo_ant = paso_sim(
-            fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.600)
-        assert est == EstadoVuelo.EMERGENCIA and ord_m_bloqueo == 0.0 and dist_ant is None, "UT-17a"
+        est, _, _, ord_m_bloqueo, _, modo_ant = paso_sim(
+            fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
+        assert est == EstadoVuelo.EMERGENCIA and ord_m_bloqueo == 0.0, "UT-17a"
         rearme_ok = fsm.rearmar_sistema_supervisado(autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True, modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True)
         assert rearme_ok is True, "UT-17-rearme: rearme válido rechazado"
         t += 0.033
-        est, dist_ant, _, _, ord_m_reval, _, modo_ant = paso_sim(
-            fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, dt_medidas=0.033)
+        est, _, _, ord_m_reval, _, modo_ant = paso_sim(
+            fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and fsm.frames_consecutivos == 1 and ord_m_reval is None, "UT-17b"
         return "UT-17 [Aislada]: Watchdog en CONTROL_ACTIVO ante pausa dt >= 0.5 s"
 
     def ut_18():
-        _, _, kal = nuevo_contexto()
-        f_inicial = kal.F[0, 1]
-        assert abs(f_inicial - 0.033) < 1e-5, "UT-18a"
-        
-        dt_custom = 0.125
-        kal.actualizar(110.0, dt_medidas=dt_custom)
-        
-        assert abs(kal.F[0, 1] - dt_custom) < 1e-5, "UT-18b"
-        assert abs(kal.Q[0, 0] - (0.1 * dt_custom)) < 1e-5, "UT-18c"
-        assert np.allclose(kal.P, kal.P.T, atol=1e-7), "UT-18d: Matriz P perdió simetría"
-        vals_aut = np.linalg.eigvalsh(kal.P)
-        assert np.all(vals_aut >= -1e-12), "UT-18e: Matriz P dejó de ser semidefinida positiva"
-        return "UT-18 [Aislada]: Verificación formal de actualización de F, Q y estabilidad numérica de P (Joseph)"
-
-
+        # D-4: AUD-05 no conserva copias de la percepción y su ciclo entrega exactamente
+        # la medida y la estimación de percepcion.ProcesadorVision.
+        for nombre in ("ValidadorVisual", "FiltroKalmanCinematico", "seleccionar_marcador_objetivo",
+                       "crear_detector_aruco", "MTX_RUNCAM_CALIBRADA", "DIST_RUNCAM_CALIBRADA"):
+            assert nombre not in globals(), f"UT-18a: copia local {nombre} presente"
+        fsm, proc = nuevo_contexto()
+        ref = pc.ProcesadorVision(cal_t, detector=DetectorZ())
+        secuencia = [100.0, 99.5, 99.0, None, 98.2, 97.9, 180.0, 97.0, 96.4, 96.0, 95.5, 95.1]
+        t = 1.0
+        for z in secuencia:
+            t += 0.033
+            proc.detector.z = z
+            ref.detector.z = z
+            r = ejecutar_ciclo_control_integrado(
+                fsm=fsm, procesador=proc, frame=FRAME_T, modo_pixhawk="ALT_HOLD",
+                modo_anterior="ALT_HOLD", t_actual=t, calibracion_autorizada_ok=True,
+                dt_medidas_in=0.033, transmisor_mavlink=lambda *a: True, vehiculo_ref=None)
+            rr = ref.procesar(FRAME_T, t)
+            assert (r["z_candidata"] is not None) == rr.valida, ("UT-18b", z, r["motivo_rechazo"], rr.motivo)
+            if rr.valida:
+                assert r["z_candidata"] == rr.z, "UT-18c"
+            assert r["z_estimada"] == rr.z_est and r["v_estimada"] == rr.v_est, "UT-18d"
+        return "UT-18 [D-4]: sin copias locales; el ciclo usa la medida y la estimación de percepcion.py sin alterarlas"
 
     def ut_dt_limite_ciclo_integrado():
-        fsm, val, kal = nuevo_contexto()
+        fsm, proc = nuevo_contexto()
         llamadas = []
 
         def mock_transmisor(veh, vx, vy, vz):
@@ -1917,21 +1671,15 @@ def ejecutar_pruebas_unitarias():
 
         resultado = ejecutar_ciclo_control_integrado(
             fsm=fsm,
-            kalman=kal,
-            validador=val,
-            mtx=MTX_RUNCAM_CALIBRADA,
-            dist=DIST_RUNCAM_CALIBRADA,
-            puntos_3d=pts_3d,
-            frame=np.zeros((480, 640, 3), dtype=np.uint8),
+            procesador=proc,
+            frame=FRAME_T,
             modo_pixhawk="GUIDED",
             modo_anterior="GUIDED",
             t_actual=time.monotonic(),
             calibracion_autorizada_ok=True,
-            distancia_anterior_in=100.0,
             dt_medidas_in=MAX_DT_CICLO_S,
             transmisor_mavlink=mock_transmisor,
             vehiculo_ref=None,
-            detector=None,
         )
 
         assert resultado["estado_final"] == EstadoVuelo.EMERGENCIA
@@ -1946,10 +1694,7 @@ def ejecutar_pruebas_unitarias():
 
 
     def ut_frame_estricto():
-        frame_ok = np.zeros((480, 640, 3), dtype=np.uint8)
-        assert validar_frame_y_calibracion(
-            frame_ok, True, mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA
-        )[0]
+        assert validar_frame_y_calibracion(FRAME_T, True, mtx=mtx_t, dist=dist_t)[0]
         casos = [
             (None, "FRAME_NO_ES_NUMPY_NDARRAY"),
             (np.zeros((480, 640), dtype=np.uint8), "FRAME_DIMENSIONES_INVALIDAS"),
@@ -1957,28 +1702,25 @@ def ejecutar_pruebas_unitarias():
             (np.zeros((480, 640, 3), dtype=object), "FRAME_DTYPE_NO_COMPATIBLE"),
         ]
         for frame, esperado in casos:
-            ok, motivo = validar_frame_y_calibracion(
-                frame, True, mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA
-            )
+            ok, motivo = validar_frame_y_calibracion(frame, True, mtx=mtx_t, dist=dist_t)
             assert not ok and esperado in motivo, (esperado, motivo)
         return "UT-frame-estricto: ndarray, dimensiones, canales BGR y dtype"
 
     def ut_dt_invalidos_no_vision():
         for dt in (None, float("nan"), float("inf"), 0.0, -0.1, True, "0.03"):
-            fsm_t, val_t, kal_t = nuevo_contexto()
+            fsm_t, proc_t = nuevo_contexto()
             llamadas = []
             class DetectorNoDebeEjecutarse:
                 def detectMarkers(self, gray):
                     llamadas.append("vision")
                     raise AssertionError("No debe ejecutarse visión con dt inválido")
+            proc_t.detector = DetectorNoDebeEjecutarse()
             resultado = ejecutar_ciclo_control_integrado(
-                fsm=fsm_t, kalman=kal_t, validador=val_t,
-                mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA,
-                puntos_3d=pts_3d, frame=np.zeros((480, 640, 3), dtype=np.uint8),
+                fsm=fsm_t, procesador=proc_t, frame=FRAME_T,
                 modo_pixhawk="GUIDED", modo_anterior="GUIDED", t_actual=1.0,
-                calibracion_autorizada_ok=True, distancia_anterior_in=None,
+                calibracion_autorizada_ok=True,
                 dt_medidas_in=dt, transmisor_mavlink=lambda *args: True,
-                vehiculo_ref=None, detector=DetectorNoDebeEjecutarse(), id_objetivo=7,
+                vehiculo_ref=None,
             )
             assert resultado["estado_final"] == EstadoVuelo.EMERGENCIA
             assert "DT_INVALIDO" in resultado["motivo_rechazo"]
@@ -1998,13 +1740,15 @@ def ejecutar_pruebas_unitarias():
         return "UT-VISION-POSE: solvePnP cm->m, transformación pared/NED y orientación sintética"
 
     def ut_id_objetivo_none_rechazado():
-        esquinas = [np.zeros((1, 4, 2), dtype=np.float32)]
-        ids = np.array([[0]], dtype=np.int32)
-        seleccion, indice, motivo = seleccionar_marcador_objetivo(esquinas, ids, None)
-        assert seleccion is None and indice is None and motivo == "ID_OBJETIVO_NO_CONFIGURADO"
-        seleccion, indice, motivo = seleccionar_marcador_objetivo(esquinas, ids, 0)
-        assert seleccion is not None and indice == 0 and motivo == "OK"
-        return "UT-ARUCO-ID: ID None bloqueado y solo se acepta el ID explícito 0"
+        for id_malo in (None, -1, 50, "0"):
+            rechazado = False
+            try:
+                pc.ProcesadorVision(cal_t, id_objetivo=id_malo, detector=DetectorZ())
+            except ValueError:
+                rechazado = True
+            assert rechazado, f"ID objetivo {id_malo!r} aceptado"
+        assert ID_ARUCO_OBJETIVO == 0
+        return "UT-ARUCO-ID: ID objetivo ausente o fuera de DICT_4X4_50 rechazado; el configurado es el 0"
 
     def ut_bloqueo_hasta_ekf_valido():
         fsm = FSM_Seguridad()
@@ -2051,13 +1795,19 @@ def ejecutar_pruebas_unitarias():
             ok2, _ = pub.publicar(veh, p2, t_monotonic=1.04)
             assert ok2 and len(veh.mensajes) == 3 and veh.flushes == 2
             assert pub.poses_publicadas == 2
-            # Hueco de cadencia: no es fallo de transporte; reinicia historial y no deriva
+            # D-1: un hueco < 0,5 s conserva el historial; la velocidad se deriva de dos
+            # poses reales (la de antes y la de después del hueco).
+            p3 = dict(p2); p3["x_ned_m"] = 1.10
+            ok3, estado3 = pub.publicar(veh, p3, t_monotonic=1.44)
+            assert ok3 and estado3 == "POSE_Y_VELOCIDAD_PUBLICADAS" and pub.poses_publicadas == 3, estado3
+            assert len(veh.mensajes) == 5 and abs(veh.mensajes[-1].args[1] - 0.06 / 0.40) < 1e-9
+            # Hueco >= 0,5 s: no es fallo de transporte; reinicia historial y no deriva
             # velocidad a través del hueco.
-            ok3, estado3 = pub.publicar(veh, p2, t_monotonic=1.30)
-            assert ok3 and "HUECO" in estado3, estado3
-            assert len(veh.mensajes) == 4, "UT-VISION-TX-MOCK: se derivó velocidad a través del hueco"
+            ok4, estado4 = pub.publicar(veh, p3, t_monotonic=1.95)
+            assert ok4 and "HUECO" in estado4, estado4
+            assert len(veh.mensajes) == 6, "UT-VISION-TX-MOCK: se derivó velocidad a través del hueco"
             assert pub.poses_publicadas == 1, "UT-VISION-TX-MOCK: el recuento de poses no se reinició"
-            return "UT-VISION-TX-MOCK: separa pose/velocidad; un hueco de cadencia reinicia el historial sin fallo de transporte"
+            return "UT-VISION-TX-MOCK: separa pose/velocidad; hueco < 0,5 s conserva el historial; >= 0,5 s lo reinicia sin fallo de transporte"
         finally:
             DRONEKIT_DISPONIBLE = dronekit_original
             if mavutil_original is None:
@@ -2069,53 +1819,53 @@ def ejecutar_pruebas_unitarias():
     # Pruebas de la Fase 1 (estados, intervención, disponibilidad, recuperación).
     # Todas son de software con vehículo, cámara y enlace simulados.
     # ------------------------------------------------------------------
-    def llevar_a_control(fsm, val, kal, t=0.0, z=100.0):
-        dist_ant, modo_ant = None, "GUIDED"
+    def llevar_a_control(fsm, proc, t=0.0, z=100.0):
+        modo_ant = "GUIDED"
         for _ in range(FRAMES_VALIDACION_REQ):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, z, 0.0, t)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, z, 0.0, t)
         assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m > 0.0, "setup CONTROL_ACTIVO"
-        return dist_ant, modo_ant, t
+        return modo_ant, t
 
     def ut_f1_salida_a_modo_no_piloto():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = llevar_a_control(fsm, val, kal)
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = llevar_a_control(fsm, proc)
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "LAND", True, 100.0, 0.0, t)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "LAND", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA and fsm.en_emergencia_latched and ord_m is None, "F1-LAND-a"
         assert fsm.causa_emergencia == "SALIDA_DE_GUIDED_A_LAND", fsm.causa_emergencia
         # Volver a GUIDED sin pasar por el piloto no reanuda: solo ceros.
         for _ in range(12):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
             assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "F1-LAND-b"
         assert fsm.causa_emergencia == "SALIDA_DE_GUIDED_A_LAND", "F1-LAND-c: causa no conservada"
         assert fsm.frames_consecutivos == FRAMES_VALIDACION_REQ, "F1-LAND-d: visión no contada en EMERGENCIA"
         # El piloto toma el mando (ALT_HOLD): se libera; la validación visual se conserva.
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.VALIDACION and not fsm.en_emergencia_latched and ord_m is None, "F1-LAND-e"
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.CONTROL_ACTIVO and ord_m > 0.0, "F1-LAND-f"
         # Un enclavamiento de transporte no lo libera el piloto.
         fsm.forzar_emergencia(transporte_roto=True, causa="PRUEBA_TRANSPORTE")
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "ALT_HOLD", True, 100.0, 0.0, t)
         assert est == EstadoVuelo.EMERGENCIA and fsm.en_fallo_transporte_latched, "F1-LAND-g"
         return "F1-MODO: salida a LAND/modo no piloto enclava con causa; solo el piloto (ALT_HOLD/STABILIZE) la libera; transporte no"
 
     def ut_f1_disponibilidad_vigilada_en_control():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = llevar_a_control(fsm, val, kal)
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = llevar_a_control(fsm, proc)
         t += 0.033
-        est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, nav=False)
+        est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t, nav=False)
         assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "F1-DISP-a"
         assert fsm.causa_emergencia == "DISPONIBILIDAD_PERDIDA_EN_CONTROL", fsm.causa_emergencia
         # Recuperar la disponibilidad no reanuda por sí solo.
         for _ in range(15):
             t += 0.033
-            est, dist_ant, _, _, ord_m, _, modo_ant = paso_sim(fsm, val, kal, dist_ant, modo_ant, "GUIDED", True, 100.0, 0.0, t, nav=True)
+            est, _, _, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, 100.0, 0.0, t, nav=True)
             assert est == EstadoVuelo.EMERGENCIA and ord_m == 0.0, "F1-DISP-b"
         # Valor por defecto cerrado: sin disponibilidad explícita no se entra en control.
         fsm2 = FSM_Seguridad()
@@ -2125,8 +1875,8 @@ def ejecutar_pruebas_unitarias():
         return "F1-DISP: pérdida de disponibilidad en CONTROL_ACTIVO enclava; su recuperación no reanuda; por defecto cerrado"
 
     def ut_f1_rearme_sin_emergencia():
-        fsm, val, kal = nuevo_contexto()
-        dist_ant, modo_ant, t = llevar_a_control(fsm, val, kal)
+        fsm, proc = nuevo_contexto()
+        modo_ant, t = llevar_a_control(fsm, proc)
         ok = fsm.rearmar_sistema_supervisado(autorizacion_operador=True, enlace_verificado=True, vehiculo_desarmado=True,
                                              modo_verificado=True, calibracion_autorizada=True, transporte_verificado=True)
         assert ok is False and fsm.estado == EstadoVuelo.CONTROL_ACTIVO, "F1-R"
@@ -2134,36 +1884,20 @@ def ejecutar_pruebas_unitarias():
 
     def ut_f1_consigna_y_admision():
         # Admisión 20-250 cm (límites inclusivos) y saturación de la consigna P.
-        val = ValidadorVisual()
+        val = pc.ValidadorVisual()   # el mismo que usa AUD-05 a través de percepcion (D-4)
         for z, esperado in ((19.9, False), (20.0, True), (250.0, True), (250.1, False)):
-            rvec = np.zeros((3, 1), dtype=np.float32)
-            tvec = np.array([[0.0], [0.0], [z]], dtype=np.float32)
-            pts, _ = cv2.projectPoints(pts_3d, rvec, tvec, mtx_t, dist_t)
-            ok, mot = val.auditar(z, None, pts_3d, pts.reshape(-1, 2).astype(np.float32), rvec, tvec, mtx_t, dist_t, EstadoVuelo.BUSQUEDA)
+            ok, mot = val.auditar(z, 0.5)
             assert ok is esperado, (z, mot)
         for z, v_esp in ((120.0, 0.30), (100.0, 0.30), (95.0, 0.225), (80.0, 0.0), (65.0, -0.225), (60.0, -0.30)):
-            fsm, val2, kal = nuevo_contexto()
-            dist_ant, modo_ant, t = None, "GUIDED", 0.0
+            fsm, proc = nuevo_contexto()
+            modo_ant, t = "GUIDED", 0.0
             for _ in range(60):
                 t += 0.033
-                est, dist_ant, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, val2, kal, dist_ant, modo_ant, "GUIDED", True, z, 0.0, t)
+                est, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, z, 0.0, t)
             assert est == EstadoVuelo.CONTROL_ACTIVO and abs(ord_m - v_esp) < 0.005, (z, ord_m)
         return "F1-DIST: admisión 20-250 cm; consigna saturada a +/-0,30 m/s fuera de 60-100 cm"
 
     # --- Ciclo integrado con publicador y enlace simulados ---
-    R_frontal, _ = cv2.Rodrigues(np.diag([1.0, -1.0, -1.0]))
-
-    class DetectorZ:
-        """Detector sintético: proyecta el marcador frontal a la distancia z (None = sin marcador)."""
-        def __init__(self):
-            self.z = 100.0
-        def detectMarkers(self, gray):
-            if self.z is None:
-                return [], None, []
-            pts, _ = cv2.projectPoints(pts_3d, R_frontal.astype(np.float32),
-                                       np.array([[0.0], [0.0], [self.z]], dtype=np.float32), mtx_t, dist_t)
-            return [pts.reshape(1, 4, 2).astype(np.float32)], np.array([[7]], dtype=np.int32), []
-
     class VehiculoSim:
         def __init__(self):
             self.mensajes = 0
@@ -2178,32 +1912,27 @@ def ejecutar_pruebas_unitarias():
     class EscenarioIntegrado:
         """Reproduce el ciclo de main(): disponibilidad simplificada = GUIDED + selección + 10 poses."""
         def __init__(self, modo_inicial):
-            self.fsm, self.val, self.kal = nuevo_contexto()
+            self.fsm, self.proc = nuevo_contexto()
             self.pub = PublicadorVisionMavlink()
             self.veh = VehiculoSim()
-            self.det = DetectorZ()
+            self.det = self.proc.detector
             self.tx = []
-            self.dist = None
             self.modo_ant = modo_inicial
             self.sel = False
             self.t = 10.0
         def transmisor(self, veh, vx, vy, vz):
             self.tx.append(vx)
-        def paso(self, modo, dt=0.034):
+        def paso(self, modo, dt=0.034, frame=None):
             self.t += dt
             self.sel = actualizar_seleccion_guided(self.sel, self.modo_ant, modo, True)
             disp = modo == "GUIDED" and self.sel and self.pub.poses_publicadas >= FRAMES_VALIDACION_REQ
             r = ejecutar_ciclo_control_integrado(
-                fsm=self.fsm, kalman=self.kal, validador=self.val, mtx=MTX_RUNCAM_CALIBRADA, dist=DIST_RUNCAM_CALIBRADA,
-                puntos_3d=pts_3d, frame=np.zeros((480, 640, 3), dtype=np.uint8), modo_pixhawk=modo,
+                fsm=self.fsm, procesador=self.proc, frame=FRAME_T if frame is None else frame, modo_pixhawk=modo,
                 modo_anterior=self.modo_ant, t_actual=self.t, calibracion_autorizada_ok=True,
-                distancia_anterior_in=self.dist, dt_medidas_in=dt, transmisor_mavlink=self.transmisor,
-                vehiculo_ref=self.veh, detector=self.det, id_objetivo=7, rumbo_normal_pared_deg=0.0,
+                dt_medidas_in=dt, transmisor_mavlink=self.transmisor,
+                vehiculo_ref=self.veh, rumbo_normal_pared_deg=0.0,
                 offset_camara_cuerpo_m=[0.0, 0.0, 0.0], origen_ekf_en_pared_m=[0.0, 0.0, 0.0],
                 publicador_vision=self.pub, navegacion_ekf_valida=disp)
-            self.dist = r["distancia_anterior"]
-            if r["z_candidata"] is None:
-                self.pub.invalidar_historial()   # mismo tratamiento que main()
             self.modo_ant = modo
             return r
 
@@ -2299,8 +2028,11 @@ def ejecutar_pruebas_unitarias():
                 r = e.paso("GUIDED")
             assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO, "F1-R05 setup"
             e.det.z = None
-            r = e.paso("GUIDED")
-            assert r["estado_final"] == EstadoVuelo.EMERGENCIA and e.fsm.causa_emergencia == "PERDIDA_VISION_EN_CONTROL"
+            for _ in range(15):   # 15 x 34 ms > 0,5 s: D-1 agotada
+                r = e.paso("GUIDED")
+            assert r["estado_final"] == EstadoVuelo.EMERGENCIA
+            causa = e.fsm.causa_emergencia
+            assert causa.startswith("PERDIDA_VISION_EN_CONTROL"), causa
             e.det.z = 100.0
             publicadas = []
             for _ in range(20):
@@ -2308,7 +2040,7 @@ def ejecutar_pruebas_unitarias():
                 publicadas.append(r["estado_vision_tx"])
                 assert r["estado_final"] == EstadoVuelo.EMERGENCIA and e.tx[-1] == 0.0, "F1-R05: control reanudado"
             assert any(p.startswith("POSE") for p in publicadas), "F1-R05: sin publicación de visión en EMERGENCIA"
-            assert e.fsm.causa_emergencia == "PERDIDA_VISION_EN_CONTROL", "F1-I05: causa no conservada"
+            assert e.fsm.causa_emergencia == causa, "F1-I05: causa no conservada"
             return "F1-R05/I05: en EMERGENCIA se publica visión validada sin reanudar control y se conserva la causa"
         return con_mavlink_simulado(cuerpo)
 
@@ -2316,9 +2048,9 @@ def ejecutar_pruebas_unitarias():
         class Obj:
             def __init__(self, **kw):
                 self.__dict__.update(kw)
-        params_ok = {"VISO_TYPE": 3.0, "VISO_POS_X": 0.0, "VISO_POS_Y": 0.0, "VISO_POS_Z": 0.0,
+        params_ok = {"VISO_TYPE": 1.0, "VISO_POS_X": 0.0, "VISO_POS_Y": 0.0, "VISO_POS_Z": 0.0,
                      "EK3_SRC1_POSXY": 6.0, "EK3_SRC1_VELXY": 6.0, "EK3_SRC1_POSZ": 1.0,
-                     "EK3_SRC1_VELZ": 6.0, "EK3_SRC1_YAW": 1.0}
+                     "EK3_SRC1_VELZ": 6.0, "EK3_SRC1_YAW": 6.0}
         def veh(**cambios):
             base = dict(parameters=dict(params_ok), last_heartbeat=0.2, ekf_ok=True, armed=True,
                         system_status=Obj(state="ACTIVE"),
@@ -2341,6 +2073,18 @@ def ejecutar_pruebas_unitarias():
             # Configuración EKF del .param de referencia (GPS, VISO_TYPE=0): no disponible.
             params_gps = dict(params_ok, VISO_TYPE=0.0, EK3_SRC1_POSXY=3.0, EK3_SRC1_VELXY=3.0, EK3_SRC1_VELZ=3.0)
             casos.append(((veh(parameters=params_gps), "GUIDED", True, 10), "PARAMETRO_EKF_INCOMPATIBLE:VISO_TYPE"))
+            # A-12: la altura de la visión no es la configuración decidida; la guiñada admite
+            # brújula (1) o visión (6) hasta el SITL, pero no otras fuentes (2 = GPS).
+            casos.append(((veh(parameters=dict(params_ok, EK3_SRC1_POSZ=6.0)), "GUIDED", True, 10),
+                          "PARAMETRO_EKF_INCOMPATIBLE:EK3_SRC1_POSZ"))
+            casos.append(((veh(parameters=dict(params_ok, EK3_SRC1_YAW=2.0)), "GUIDED", True, 10),
+                          "PARAMETRO_EKF_INCOMPATIBLE:EK3_SRC1_YAW"))
+            for yaw in (1.0, 6.0):
+                assert evaluar_disponibilidad_control(veh(parameters=dict(params_ok, EK3_SRC1_YAW=yaw)),
+                                                      "GUIDED", True, 10) == (True, "DISPONIBLE"), yaw
+            # R-10: VISO_TYPE=3 (VOXL/T265 en 4.5.7) no es la conexión MAVLink que usa AUD-05.
+            casos.append(((veh(parameters=dict(params_ok, VISO_TYPE=3.0)), "GUIDED", True, 10),
+                          "PARAMETRO_EKF_INCOMPATIBLE:VISO_TYPE=3.0"))
             for args, esperado in casos:
                 ok, motivo = evaluar_disponibilidad_control(*args)
                 assert ok is False and esperado in motivo, (esperado, motivo)
@@ -2386,6 +2130,94 @@ def ejecutar_pruebas_unitarias():
             return "F1-LAND/RTL: sin consignas en LAND/RTL, visión publicada, recuperación por el piloto"
         return con_mavlink_simulado(cuerpo)
 
+
+    # ------------------------------------------------------------------
+    # Pruebas de la Fase 3, D-1 (tolerancia de 0,5 s en CONTROL_ACTIVO).
+    # ------------------------------------------------------------------
+    def control_en_escenario(e):
+        for _ in range(20):
+            e.paso("ALT_HOLD", dt=0.034)
+        for _ in range(5):
+            r = e.paso("GUIDED", dt=0.034)
+        assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and e.tx[-1] > 0.0, "setup D-1"
+        return r
+
+    def ut_f3_d1_huecos_tolerados():
+        def cuerpo():
+            for n in (1, 3, 13):   # 13 x 34 ms: la medida vuelve a los 0,48 s (< 0,5 s)
+                e = EscenarioIntegrado("ALT_HOLD")
+                control_en_escenario(e)
+                n_msg, n_poses, n_tx = e.veh.mensajes, e.pub.poses_publicadas, len(e.tx)
+                e.det.z = None
+                for _ in range(n):
+                    r = e.paso("GUIDED", dt=0.034)
+                    assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and e.fsm.en_hueco_vision, (n, r["transicion"])
+                    assert r["orden_mavlink"] == 0.0 and r["estado_vision_tx"] == "NO_PUBLICADA", (n, r["orden_mavlink"])
+                assert e.veh.mensajes == n_msg, f"D-1 ({n}): se publicó al EKF durante el hueco"
+                assert e.pub.poses_publicadas == n_poses, f"D-1 ({n}): se borró el historial de poses"
+                assert e.tx[n_tx:] == [0.0] * n, f"D-1 ({n}): orden distinta de 0 en el hueco"
+                e.det.z = 100.0
+                r = e.paso("GUIDED", dt=0.034)
+                assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and not e.fsm.en_hueco_vision, (n, r)
+                assert r["orden_mavlink"] > 0.0, f"D-1 ({n}): el control no se reanudó"
+                assert r["estado_vision_tx"].startswith("POSE"), f"D-1 ({n}): la publicación no se reanudó: {r['estado_vision_tx']}"
+                assert e.pub.poses_publicadas == n_poses + 1 and not e.fsm.en_emergencia_latched
+            return "F3-D1: huecos de 1, 3 y 13 fotogramas (hasta 0,48 s): control con orden 0, sin poses al EKF ni borrado del historial; reanuda al volver la medida"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f3_d1_hueco_agotado():
+        def cuerpo():
+            e = EscenarioIntegrado("ALT_HOLD")
+            control_en_escenario(e)
+            e.det.z = None
+            estados = [e.paso("GUIDED", dt=0.034)["estado_final"] for _ in range(15)]
+            assert estados[:14] == [EstadoVuelo.CONTROL_ACTIVO] * 14, estados
+            assert estados[14] == EstadoVuelo.EMERGENCIA, "D-1: el 15.º fotograma perdido (0,51 s) debe enclavar"
+            assert e.fsm.causa_emergencia.startswith("PERDIDA_VISION_EN_CONTROL"), e.fsm.causa_emergencia
+            e.det.z = 100.0
+            for _ in range(15):
+                r = e.paso("GUIDED", dt=0.034)
+                assert r["estado_final"] == EstadoVuelo.EMERGENCIA and r["orden_mavlink"] == 0.0, "D-1: se reanudó sin el piloto"
+            return "F3-D1: 15 fotogramas (0,5 s) sin visión enclavan PERDIDA_VISION_EN_CONTROL; recuperar la visión no reanuda"
+        return con_mavlink_simulado(cuerpo)
+
+    def ut_f3_d1_disponibilidad_en_hueco():
+        fsm = FSM_Seguridad()
+        t = 0.0
+        for _ in range(FRAMES_VALIDACION_REQ):
+            t += 1 / 30
+            fsm.actualizar(True, t, navegacion_ekf_valida=True)
+        assert fsm.estado == EstadoVuelo.CONTROL_ACTIVO
+        t += 1 / 30
+        assert fsm.actualizar(False, t, navegacion_ekf_valida=True) == EstadoVuelo.CONTROL_ACTIVO
+        t += 1 / 30
+        assert fsm.actualizar(False, t, navegacion_ekf_valida=False) == EstadoVuelo.EMERGENCIA
+        assert fsm.causa_emergencia == "DISPONIBILIDAD_PERDIDA_EN_CONTROL", fsm.causa_emergencia
+        # Una pausa del ciclo sin hueco previo sigue siendo watchdog, no pérdida de visión.
+        fsm2 = FSM_Seguridad()
+        t = 0.0
+        for _ in range(FRAMES_VALIDACION_REQ):
+            t += 1 / 30
+            fsm2.actualizar(True, t, navegacion_ekf_valida=True)
+        fsm2.actualizar(True, t + 0.6, navegacion_ekf_valida=True)
+        assert fsm2.causa_emergencia.startswith("WATCHDOG_FSM"), fsm2.causa_emergencia
+        return "F3-D1: la disponibilidad se vigila durante el hueco; una pausa sin hueco sigue siendo WATCHDOG_FSM"
+
+    def ut_f3_d1_perdida_video_cuenta_como_hueco():
+        def cuerpo():
+            e = EscenarioIntegrado("ALT_HOLD")
+            control_en_escenario(e)
+            negro = np.zeros((480, 640, 3), dtype=np.uint8)
+            r = e.paso("GUIDED", dt=0.034, frame=negro)
+            assert r["motivo_rechazo"].startswith("PERDIDA_VIDEO"), r["motivo_rechazo"]
+            assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and r["orden_mavlink"] == 0.0
+            r = e.paso("GUIDED", dt=0.034)   # transición negro -> imagen: D-2 también la descarta
+            assert r["motivo_rechazo"].startswith("PERDIDA_VIDEO") and r["orden_mavlink"] == 0.0, r["motivo_rechazo"]
+            r = e.paso("GUIDED", dt=0.034)
+            assert r["estado_final"] == EstadoVuelo.CONTROL_ACTIVO and r["orden_mavlink"] > 0.0
+            return "F3-D1/D-2: un fotograma de pérdida de vídeo cuenta como hueco tolerado (orden 0) y el control se reanuda"
+        return con_mavlink_simulado(cuerpo)
+
     pruebas = [
         ut_pose_externa_transformacion, ut_id_objetivo_none_rechazado, ut_bloqueo_hasta_ekf_valido, ut_publicador_vision_mavlink_mock,
         ut_01, ut_02, ut_03, ut_04, ut_05, ut_06, ut_07, ut_08, ut_09,
@@ -2395,6 +2227,8 @@ def ejecutar_pruebas_unitarias():
         ut_f1_consigna_y_admision, ut_f1_entrada_guided_con_publicacion, ut_f1_salida_guided_validacion_con_publicacion,
         ut_f1_hueco_no_es_fallo_transporte, ut_f1_cero_tras_fallo_publicacion, ut_f1_vision_publicada_en_emergencia,
         ut_f1_evaluar_disponibilidad, ut_f1_seleccion_guided, ut_f1_land_rtl_sin_ordenes,
+        ut_f3_d1_huecos_tolerados, ut_f3_d1_hueco_agotado, ut_f3_d1_disponibilidad_en_hueco,
+        ut_f3_d1_perdida_video_cuenta_como_hueco,
     ]
 
     fallos = 0
@@ -2473,19 +2307,14 @@ def main():
         print(f"[CONEXIÓN] {cadena_conexion}")
         vehiculo = connect(cadena_conexion, wait_ready=True)
 
-        mtx, dist, npz_desde_disco, cal_matriz_ok, motivo_cal = cargar_calibracion_optica()
+        calibracion, motivo_cal = cargar_calibracion_optica()
+        cal_matriz_ok = calibracion is not None
         print(f"[CALIBRACIÓN] Estado: {motivo_cal} | Autorizada para GUIDED: {cal_matriz_ok}")
-        if not (npz_desde_disco and cal_matriz_ok):
-            raise RuntimeError("calibracion_runcam.npz ausente o inválido; se aborta sin usar calibración de respaldo.")
+        if not cal_matriz_ok:
+            raise RuntimeError("calibracion_runcam.npz ausente o inválido; se aborta (no hay calibración de respaldo).")
 
-        detector = crear_detector_aruco()
-
-        puntos_3d_aruco = np.array([
-            [-LADO_REAL_CM / 2,  LADO_REAL_CM / 2, 0],
-            [ LADO_REAL_CM / 2,  LADO_REAL_CM / 2, 0],
-            [ LADO_REAL_CM / 2, -LADO_REAL_CM / 2, 0],
-            [-LADO_REAL_CM / 2, -LADO_REAL_CM / 2, 0]
-        ], dtype=np.float32)
+        # D-4: detección, validación y filtrado de percepcion.py (los de la Fase 2).
+        procesador = pc.ProcesadorVision(calibracion, LADO_REAL_CM, ID_ARUCO_OBJETIVO)
 
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
@@ -2495,15 +2324,15 @@ def main():
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RESOLUCION_CALIBRADA[1])
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        kalman = FiltroKalmanCinematico(dt_inicial=0.033, var_pos=0.1, var_vel=0.05, var_medida=8.0, pos_inicial=120.0)
-        validador = ValidadorVisual()
         fsm = FSM_Seguridad()
         publicador_vision = PublicadorVisionMavlink()
 
-        distancia_anterior = None
-        distancia_filtrada = kalman.X[0, 0]
+        distancia_filtrada = None
         velocidad_segura = 0.0
-        t_inicio_mono = time.monotonic()
+        # Reloj del bucle: perf_counter es monótono y de alta resolución. time.monotonic() en
+        # Windows avanza a saltos de 15,6 ms y repetía la marca de tiempo de fotogramas
+        # consecutivos (C3: 6 de 5038), que percepcion rechaza por no creciente.
+        t_inicio_mono = time.perf_counter()
         t_ultimo_ciclo = None  # El primer ciclo no mide pausa de bucle (arranque de cámara)
         t_ultima_medida_valida = None
         modo_anterior = vehiculo.mode.name if vehiculo.mode is not None else "DESCONOCIDO"
@@ -2519,12 +2348,12 @@ def main():
         archivo_log = open(ruta_log, "a", buffering=1, encoding="utf-8")
         archivo_log.write(
             f"\n--- INICIO SESIÓN {time.strftime('%Y-%m-%d %H:%M:%S')} | "
-            f"NPZ_Disco={npz_desde_disco} | Cal_Autorizada={cal_matriz_ok} ({motivo_cal}) ---\n"
+            f"Cal_Autorizada={cal_matriz_ok} ({motivo_cal}) ---\n"
         )
 
         while True:
             ret, frame = cap.read()
-            t_actual = time.monotonic()
+            t_actual = time.perf_counter()
             t_rel = t_actual - t_inicio_mono
             dt_ciclo = (1.0 / FRECUENCIA_VISION_OBJETIVO_HZ if t_ultimo_ciclo is None
                         else max(0.001, t_actual - t_ultimo_ciclo))
@@ -2541,7 +2370,6 @@ def main():
             if not ret or frame is None:
                 estado_previo = fsm.estado
                 estado_actual = fsm.forzar_emergencia(transporte_roto=False, causa="FALLO_CAMARA (cap.read False)")
-                distancia_anterior = None
                 velocidad_segura = 0.0
                 vel_env_str = "NO_ENV"
                 estado_env = "NO_GUIDED"
@@ -2559,7 +2387,7 @@ def main():
                 texto_err = (
                     f"T: {t_rel:7.3f}s | FSM: {estado_actual.name:18s} | "
                     f"Trans: {estado_previo.name}->{estado_actual.name} | Modo: {modo_pixhawk:10s} | "
-                    f"Z_Cand:   None | Z_Est: {kalman.X[0,0]:6.1f}cm | VelZ: +0.00 m/s | "
+                    f"Z_Cand:   None | Z_Est: {formatear_cm(estimacion_actual(procesador)[0])} | VelZ: +0.00 m/s | "
                     f"Env: {vel_env_str:8s} | ResultadoTx: FALLO_CAPTURA_CAMARA | Filtro: FALLO_CAMARA_CRITICO (cap.read False)\n"
                 )
                 print(texto_err.strip())
@@ -2574,12 +2402,10 @@ def main():
 
             # Invocación centralizada del ciclo de control integrado unificado
             res_ciclo = ejecutar_ciclo_control_integrado(
-                fsm=fsm, kalman=kalman, validador=validador, mtx=mtx, dist=dist,
-                puntos_3d=puntos_3d_aruco, frame=frame, modo_pixhawk=modo_pixhawk,
+                fsm=fsm, procesador=procesador, frame=frame, modo_pixhawk=modo_pixhawk,
                 modo_anterior=modo_anterior, t_actual=t_actual, calibracion_autorizada_ok=cal_matriz_ok,
-                distancia_anterior_in=distancia_anterior, dt_medidas_in=dt_ciclo,
-                transmisor_mavlink=enviar_velocidad_mavlink, vehiculo_ref=vehiculo, detector=detector,
-                id_objetivo=ID_ARUCO_OBJETIVO,
+                dt_medidas_in=dt_ciclo,
+                transmisor_mavlink=enviar_velocidad_mavlink, vehiculo_ref=vehiculo,
                 rumbo_normal_pared_deg=rumbo_normal_pared_deg,
                 offset_camara_cuerpo_m=offset_camara_cuerpo_m,
                 origen_ekf_en_pared_m=origen_ekf_en_pared_m,
@@ -2588,7 +2414,6 @@ def main():
             )
 
             estado_actual = res_ciclo["estado_final"]
-            distancia_anterior = res_ciclo["distancia_anterior"]
             distancia_filtrada = res_ciclo["distancia_filtrada"]
             velocidad_segura = res_ciclo["velocidad_segura"]
             orden_mavlink = res_ciclo["orden_mavlink"]
@@ -2601,8 +2426,7 @@ def main():
                 ordenes_enviadas_en_sesion = True
             if z_candidata is not None:
                 t_ultima_medida_valida = t_actual
-            elif publicador_vision is not None:
-                publicador_vision.invalidar_historial()
+            # El historial de poses lo gestiona solo ejecutar_ciclo_control_integrado (D-1).
 
             modo_anterior = modo_pixhawk
 
@@ -2648,6 +2472,7 @@ def main():
             nombre_estado_str = (
                 f"VALIDANDO ({fsm.frames_consecutivos}/{FRAMES_VALIDACION_REQ})"
                 if estado_actual == EstadoVuelo.VALIDACION
+                else f"CONTROL_ACTIVO (HUECO {fsm.tiempo_ciego:.2f}s)" if fsm.en_hueco_vision
                 else estado_actual.name
             )
             z_cand_str = (
@@ -2663,7 +2488,7 @@ def main():
             texto_causa = (f"Causa: {fsm.causa_emergencia}" if fsm.en_emergencia_latched
                            else f"Disp: {motivo_disponibilidad}")
             cv2.putText(frame, texto_causa, (20, 215), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 1)
-            cv2.putText(frame, f"Z Cand: {z_cand_str.strip()} | Z Est: {distancia_filtrada:.1f}cm", (20, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+            cv2.putText(frame, f"Z Cand: {z_cand_str.strip()} | Z Est: {formatear_cm(distancia_filtrada).strip()}", (20, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
 
             edad_medida_s = (
                 max(0.0, t_actual - t_ultima_medida_valida)
@@ -2673,7 +2498,7 @@ def main():
             texto_log = (
                 f"T: {t_rel:7.3f}s | EdadMedida: {edad_medida_str:>7s} | FSM: {nombre_estado_str:18s} | Trans: {res_ciclo['transicion']:25s} | "
                 f"Modo: {modo_pixhawk:10s} | Z_Cand: {z_cand_str} | "
-                f"Z_Est: {distancia_filtrada:6.1f}cm | Vz_K: {kalman.X[1, 0]:+6.2f}cm/s | "
+                f"Z_Est: {formatear_cm(distancia_filtrada)} | Vz_K: {formatear_cm(res_ciclo['v_estimada'], 'cm/s')} | "
                 f"Edad: {fsm.tiempo_ciego*1000.0:4.0f}ms | VelZ: {velocidad_segura:+.2f} m/s | "
                 f"Env: {vel_env_str:8s} | ResultadoTx: {resultado_transporte:34s} | Filtro: {motivo_rechazo} | "
                 f"Disp: {motivo_disponibilidad} | Causa: {fsm.causa_emergencia or '-'} | "
@@ -2693,7 +2518,7 @@ def main():
                     vehiculo, cal_matriz_ok, modo_simulacion=False
                 )
                 condiciones["calibracion_autorizada"] = bool(
-                    cal_matriz_ok and verificar_integridad_calibracion(mtx, dist, verificar_correspondencia_runcam=False)
+                    cal_matriz_ok and verificar_integridad_calibracion(calibracion.mtx, calibracion.dist)
                 )
                 condiciones["transporte_verificado"] = bool(
                     condiciones["enlace_verificado"] and
@@ -2709,9 +2534,9 @@ def main():
                     transporte_verificado=condiciones["transporte_verificado"]
                 )
                 if rearme_ok:
-                    # Tras desenclavar se parte de cero: sin poses ni distancias antiguas.
+                    # Tras desenclavar se parte de cero: sin poses antiguas. La percepción
+                    # caduca sola su referencia a los 0,5 s sin observaciones.
                     publicador_vision.invalidar_historial()
-                    distancia_anterior = None
                 estado_rearme = "ACEPTADO" if rearme_ok else "RECHAZADO"
                 print(
                     f"[REARME SUPERVISADO] {estado_rearme} | "

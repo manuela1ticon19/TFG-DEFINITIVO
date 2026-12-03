@@ -2,3 +2,7 @@
 numpy==2.2.6
 opencv-contrib-python==5.0.0.93
 pytest==7.4.0
+# Enlace MAVLink de AUD-05 y de las herramientas de la Fase 3 (versiones instaladas el 03/12/2026).
+# AUD-05 aplica en su cabecera el parche collections.MutableMapping que DroneKit necesita en Python 3.10+.
+dronekit==2.9.2
+pymavlink==2.4.49

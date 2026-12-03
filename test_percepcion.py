@@ -67,7 +67,8 @@ def correr(p, frames):
 
 # --- Calibración y frames
 def test_calibracion_real_y_fallo_sin_respaldo(tmp_path):
-    assert CAL.mtx[0, 0] == pytest.approx(315.73111283)
+    # Calibración oficial D-0 (sesión calib_20261202_165822); la antigua es 929a1803…
+    assert CAL.sha256.startswith("fa1d5267")
     malo = tmp_path / "malo.npz"
     np.savez(malo, mtx=np.full((3, 3), np.nan), dist=np.zeros(5))
     for ruta in (malo, tmp_path / "ausente.npz"):
@@ -422,3 +423,73 @@ def test_aislado_del_control_de_vuelo():
               "sys.exit(any(m.split('.')[0] in ('dronekit','pymavlink','serial') "
               "for m in sys.modules))")
     assert subprocess.run([sys.executable, "-c", codigo], cwd=RAIZ).returncode == 0
+
+
+# --- Fase 3, P3: D-2 (pérdida de vídeo) y D-5 (ángulo respecto al eje óptico)
+RUIDO = np.random.default_rng(0).integers(0, 256, (480, 640, 3), dtype=np.uint8)
+
+
+class DetectorProhibido:
+    def detectMarkers(self, _):
+        raise AssertionError("D-2: no debe detectarse en un fotograma de pérdida de vídeo")
+
+
+@pytest.mark.parametrize("gris", [0, 28, 59])
+def test_d2_imagen_oscura_es_perdida_de_video(gris):
+    p = pc.ProcesadorVision(CAL, detector=DetectorProhibido())
+    r = p.procesar(np.full((480, 640, 3), gris, np.uint8), 0.0)
+    assert not r.valida and r.motivo.startswith("PERDIDA_VIDEO") and r.ids == []
+
+
+def test_d2_cambio_brusco_es_perdida_y_la_transicion_se_descarta():
+    p = pc.ProcesadorVision(CAL)
+    assert p.procesar(MARCADOR, 0.0).valida
+    r = p.procesar(RUIDO, DT)                     # gris medio ~128, pero diferencia ~85
+    assert not r.valida and r.motivo.startswith("PERDIDA_VIDEO") and r.ids == []
+    r = p.procesar(MARCADOR, 2 * DT)              # transición ruido -> imagen: también se descarta
+    assert not r.valida and r.motivo.startswith("PERDIDA_VIDEO")
+    assert p.procesar(MARCADOR, 3 * DT).valida    # la imagen estable vuelve a ser válida
+
+
+def test_d2_imagen_estable_con_movimiento_no_es_perdida():
+    p = pc.ProcesadorVision(CAL)
+    rs = correr(p, [render(100 - 0.5 * i, x=0.3 * i) for i in range(12)])
+    assert all(r.valida for r in rs), [r.motivo for r in rs]
+
+
+def test_d2_cuenta_como_perdida_y_degrada_la_referencia():
+    p = pc.ProcesadorVision(CAL)
+    correr(p, [MARCADOR] * 10)
+    assert p.gestor.estado == E.ESTABLE
+    r = p.procesar(np.zeros((480, 640, 3), np.uint8), 10 * DT)
+    assert r.estado == E.DEGRADADA and r.origen_est == "PREDICHA"
+
+
+@pytest.mark.parametrize("gris_min,dif_max", [(0, 20), (60, 0), (-1, 20), (60, float("nan"))])
+def test_d2_umbrales_invalidos(gris_min, dif_max):
+    with pytest.raises(ValueError):
+        pc.ProcesadorVision(CAL, gris_min=gris_min, dif_max=dif_max)
+
+
+@pytest.mark.parametrize("x,ok", [
+    (0.0, True), (46.6, True), (-46.6, True), (46.7, False), (-46.7, False), (100.0, False)])
+def test_d5_validador_angulo_25_grados(x, ok):
+    # tan(25°)·100 cm = 46,63 cm
+    v, motivo = pc.ValidadorVisual().auditar(100.0, 1.0, x=x)
+    assert v is ok and (ok or motivo.startswith("RECHAZO_ANGULO")), motivo
+
+
+@pytest.mark.parametrize("grados,ok", [(0, True), (15, True), (22, True), (30, False), (35, False)])
+def test_d5_en_la_cadena_con_verdad_conocida(grados, ok):
+    x = 100.0 * np.tan(np.radians(grados))
+    r = pc.ProcesadorVision(CAL).procesar(render(100.0, x=x), 0.0)
+    assert r.valida is ok and r.z is not None, r.motivo
+    if not ok:
+        assert r.motivo.startswith("RECHAZO_ANGULO")
+
+
+def test_d5_angulo_invalido():
+    for valor in (0, 90, -5, float("nan")):
+        with pytest.raises(ValueError):
+            pc.ValidadorVisual(angulo_max_deg=valor)
+    assert pc.ValidadorVisual().auditar(100.0, 1.0, x=float("nan"))[0] is False
