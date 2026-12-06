@@ -9,6 +9,9 @@ Fase 3, P3 (2026-12-02): D-2, pérdida de vídeo (gris medio < 60 o diferencia m
 fotograma anterior > 20 → PERDIDA_VIDEO, sin detección) y D-5, Z válida solo con el centro
 del marcador a <= 25° del eje óptico en horizontal (RECHAZO_ANGULO). Ambos cuentan como
 observación no válida.
+
+Fase 4, 4.2 (2026-12-04): imagen congelada (iguales_max; AUD-05 usa 3): el 5.º fotograma
+idéntico seguido es PERDIDA_VIDEO (congelada). Desactivado por defecto.
 """
 import hashlib
 from dataclasses import dataclass, field
@@ -204,9 +207,12 @@ class FiltroKalmanCinematico:
     desconocida: var_vel_inicial = (30 cm/s)^2, valor preliminar. Q integra ambos ruidos
     en dt, de modo que predecir un intervalo entero o troceado da el mismo resultado.
     Una operación inválida lanza ValueError sin modificar el estado.
+    var_vel = 20 (Fase 4, intento 9 en SITL): con 0.05, tras un tramo quieto el filtro
+    iba ~0,7 s y hasta 29 cm por detrás al arrancar la aproximación y el lazo oscilaba
+    entre 54 y 122 cm. En los vídeos de Fase 2 el ruido de Z_Est sube como mucho 0,013 cm.
     """
 
-    def __init__(self, var_pos=0.1, var_vel=0.05, var_medida=8.0, var_vel_inicial=900.0,
+    def __init__(self, var_pos=0.1, var_vel=20.0, var_medida=8.0, var_vel_inicial=900.0,
                  dt_max=0.5):
         self.vp = validar_escalar_real_finito(var_pos, "var_pos")
         self.vv = validar_escalar_real_finito(var_vel, "var_vel")
@@ -342,11 +348,18 @@ class Resultado:
 class ProcesadorVision:
     def __init__(self, calibracion, lado_cm=LADO_REAL_CM, id_objetivo=ID_ARUCO_OBJETIVO,
                  validador=None, kalman=None, gestor=None, detector=None,
-                 gris_min=60.0, dif_max=20.0):
+                 gris_min=60.0, dif_max=20.0, iguales_max=None):
         # D-2 (Fase 2, C3): el ruido de pérdida de vídeo llega con ret=True. Imagen real:
         # gris medio 123-125, diferencia con el anterior 2,5-7; ruido: 25-30 y 30-33.
+        # Imagen congelada (Fase 4, vuelo C en SITL): la captura sigue entregando el mismo
+        # fotograma y la medida parece válida. En las 20 grabaciones de Fase 2, el 4,5 % de
+        # los fotogramas es idéntico al anterior, como mucho 2 seguidos. Con iguales_max = 3
+        # (lo que usa AUD-05), el 4.º idéntico seguido (5 fotogramas iguales, ~0,17 s) es
+        # pérdida. None (por defecto) lo desactiva: las pruebas sintéticas repiten imágenes.
         self.gris_min = _positivo(gris_min, "gris_min")
         self.dif_max = _positivo(dif_max, "dif_max")
+        self.iguales_max = None if iguales_max is None else _entero(iguales_max, "iguales_max", 1, 1000)
+        self.iguales_seguidos = 0
         self.gris_anterior = None
         self.cal = calibracion
         self.puntos_3d = puntos_marcador(lado_cm)
@@ -430,6 +443,10 @@ class ProcesadorVision:
         if media < self.gris_min or (dif is not None and dif > self.dif_max):
             texto_dif = "-" if dif is None else f"{dif:.1f}"
             r.motivo = f"PERDIDA_VIDEO (gris {media:.1f}, dif {texto_dif})"
+            return
+        self.iguales_seguidos = self.iguales_seguidos + 1 if dif == 0.0 else 0
+        if self.iguales_max is not None and self.iguales_seguidos > self.iguales_max:
+            r.motivo = f"PERDIDA_VIDEO (congelada, {self.iguales_seguidos + 1} fotogramas iguales)"
             return
         esquinas, ids, _ = self.detector.detectMarkers(gris)
         r.ids = [] if ids is None else [int(i) for i in np.asarray(ids).reshape(-1)]

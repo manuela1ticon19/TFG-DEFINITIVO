@@ -84,7 +84,10 @@ except ImportError:
 # ==========================================
 DISTANCIA_OBJETIVO_CM = 80.0
 MAX_VELOCIDAD = 0.30             # Límite máximo de velocidad longitudinal (m/s)
-Kp_z = 0.015                     # Ganancia proporcional longitudinal ((m/s)/cm)
+Kp_z = 0.008                     # Ganancia proporcional longitudinal ((m/s)/cm)
+# Fase 4 (SITL, intento 11b): con 0.015 y ~0,7 s de retardo entre la orden y el movimiento,
+# oscilación mantenida de 72-88 cm; 0.008 es estable en simulación. Hay que revisarla con el
+# retardo medido en el dron real.
 # Marcador, resolución e ID: los de percepcion.py (D-4), sin copias locales.
 LADO_REAL_CM = pc.LADO_REAL_CM                # Lado real medido del marcador ArUco (cm)
 RESOLUCION_CALIBRADA = pc.RESOLUCION_CALIBRADA  # (ancho, alto) de la calibración óptica
@@ -1888,14 +1891,14 @@ def ejecutar_pruebas_unitarias():
         for z, esperado in ((19.9, False), (20.0, True), (250.0, True), (250.1, False)):
             ok, mot = val.auditar(z, 0.5)
             assert ok is esperado, (z, mot)
-        for z, v_esp in ((120.0, 0.30), (100.0, 0.30), (95.0, 0.225), (80.0, 0.0), (65.0, -0.225), (60.0, -0.30)):
+        for z, v_esp in ((125.0, 0.30), (120.0, 0.30), (100.0, 0.16), (80.0, 0.0), (65.0, -0.12), (40.0, -0.30)):
             fsm, proc = nuevo_contexto()
             modo_ant, t = "GUIDED", 0.0
             for _ in range(60):
                 t += 0.033
                 est, _, v_s, ord_m, _, modo_ant = paso_sim(fsm, proc, modo_ant, "GUIDED", True, z, 0.0, t)
             assert est == EstadoVuelo.CONTROL_ACTIVO and abs(ord_m - v_esp) < 0.005, (z, ord_m)
-        return "F1-DIST: admisión 20-250 cm; consigna saturada a +/-0,30 m/s fuera de 60-100 cm"
+        return "F1-DIST: admisión 20-250 cm; consigna saturada a +/-0,30 m/s fuera de 42,5-117,5 cm"
 
     # --- Ciclo integrado con publicador y enlace simulados ---
     class VehiculoSim:
@@ -2314,7 +2317,8 @@ def main():
             raise RuntimeError("calibracion_runcam.npz ausente o inválido; se aborta (no hay calibración de respaldo).")
 
         # D-4: detección, validación y filtrado de percepcion.py (los de la Fase 2).
-        procesador = pc.ProcesadorVision(calibracion, LADO_REAL_CM, ID_ARUCO_OBJETIVO)
+        # Fase 4 (SITL, vuelo C): 5 fotogramas idénticos seguidos = imagen congelada = PERDIDA_VIDEO.
+        procesador = pc.ProcesadorVision(calibracion, LADO_REAL_CM, ID_ARUCO_OBJETIVO, iguales_max=3)
 
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
