@@ -465,6 +465,43 @@ def test_d2_cuenta_como_perdida_y_degrada_la_referencia():
     assert r.estado == E.DEGRADADA and r.origen_est == "PREDICHA"
 
 
+# --- Fase 4, 4.2 (vuelo C en SITL): imagen congelada
+def test_congelada_desactivada_por_defecto():
+    p = pc.ProcesadorVision(CAL)
+    assert all(r.valida for r in correr(p, [MARCADOR] * 12))
+
+
+def test_congelada_tolera_cuatro_iguales_y_el_quinto_es_perdida():
+    p = pc.ProcesadorVision(CAL, iguales_max=3)
+    rs = correr(p, [MARCADOR] * 7)
+    assert [r.valida for r in rs] == [True] * 4 + [False] * 3, [r.motivo for r in rs]
+    assert rs[4].motivo == "PERDIDA_VIDEO (congelada, 5 fotogramas iguales)"
+    assert rs[4].ids == []
+
+
+def test_congelada_se_reinicia_con_un_fotograma_distinto():
+    p = pc.ProcesadorVision(CAL, iguales_max=3)
+    a, b = render(100.0), render(99.0)
+    rs = correr(p, [a, a, a, b, b, b, a, a, a, a])   # rachas de 3 iguales: como en el vídeo real
+    assert all(r.valida for r in rs), [r.motivo for r in rs]
+
+
+def test_congelada_degrada_y_vuelve_al_cambiar_la_imagen():
+    p = pc.ProcesadorVision(CAL, iguales_max=3)
+    movimiento = [render(100.0 - 0.5 * i) for i in range(10)]
+    rs = correr(p, movimiento + [movimiento[-1]] * 4 + [render(94.0)])
+    assert rs[9].estado == E.ESTABLE and all(r.valida for r in rs[:13])
+    assert rs[13].motivo.startswith("PERDIDA_VIDEO (congelada")
+    assert rs[13].estado == E.DEGRADADA and rs[13].origen_est == "PREDICHA"
+    assert rs[-1].valida
+
+
+@pytest.mark.parametrize("iguales_max", [0, -1, 2.5, True])
+def test_congelada_parametro_invalido(iguales_max):
+    with pytest.raises(ValueError):
+        pc.ProcesadorVision(CAL, iguales_max=iguales_max)
+
+
 @pytest.mark.parametrize("gris_min,dif_max", [(0, 20), (60, 0), (-1, 20), (60, float("nan"))])
 def test_d2_umbrales_invalidos(gris_min, dif_max):
     with pytest.raises(ValueError):

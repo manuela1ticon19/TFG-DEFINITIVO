@@ -1,0 +1,5 @@
+# Fase 4, 4.2F — A-12: guiñada de la VISIÓN en el juego de fuentes 1 (el de la placa).
+# Se carga DESPUÉS de f4_sitl_vision.parm, que la deja en la brújula (EK3_SRC1_YAW 1):
+#   bash herramientas/f3_sitl_wsl.sh herramientas/f4_sitl_vision.parm herramientas/f4_sitl_a12_yaw6.parm
+# Solo SITL. El juego 3 (GPS, SWD abajo) sigue con la brújula.
+EK3_SRC1_YAW 6

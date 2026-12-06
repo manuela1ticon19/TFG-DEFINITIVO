@@ -5,3 +5,6 @@ __pycache__/
 # fotos de calibracion (salen personas)
 resultados/fase2/calib_*/img_*.png
 resultados/fase2/_diag_*.png
+
+# Registro que AUD-05 escribe junto a su archivo al ejecutarse (main)
+registro_failsafe_dryrun.txt

@@ -1,0 +1,43 @@
+# Fase 4 — SITL con visión externa y modos de vuelo como en la placa. Se carga encima de
+# copter.parm y f3_sitl_failsafes.parm:  bash herramientas/f3_sitl_wsl.sh herramientas/f4_sitl_vision.parm
+# Visión externa por MAVLink (R-10, A-12): horizontal de la visión, altura del barómetro.
+VISO_TYPE 1
+VISO_POS_X 0
+VISO_POS_Y 0
+VISO_POS_Z 0
+EK3_SRC1_POSXY 6
+EK3_SRC1_VELXY 6
+EK3_SRC1_VELZ 6
+EK3_SRC1_POSZ 1
+# Armado: el marcador no se ve desde el suelo, así que «VisOdom: not healthy» impediría armar.
+# Se desactiva SOLO esa comprobación (bit 18) y se mantienen las demás: suma de los bits
+# 1-17 y 19 = 786430 (en la placa hoy es 0 = todas desactivadas, R-34).
+ARMING_CHECK 786430
+# Guiñada: brújula para empezar (A-12 se decide en 4.2, con el marcador no visible al despegar).
+EK3_SRC1_YAW 1
+# Modos en CH5 como el SWC de la FS-i6X: 1000 Stabilize, 1500 AltHold, 2000 Guided (.param de la placa).
+FLTMODE_CH 5
+# SOLO SITL (intento 7): SWC arriba = LOITER (5) en lugar de Stabilize. ALT_HOLD no mantiene la
+# posición aunque el EKF use GPS (el dron derivó 3 m con el EKF siguiéndolo a 2 cm); LOITER sí.
+# En la placa, FLTMODE1 sigue siendo Stabilize (0).
+FLTMODE1 5
+FLTMODE2 0
+FLTMODE3 0
+FLTMODE4 2
+FLTMODE5 0
+FLTMODE6 4
+# Puerto 5765 (--serial5 tcp:5 en f3_sitl_wsl.sh) en MAVLink2 para f4_mando_usb.py (FS-i6X por USB).
+SERIAL5_PROTOCOL 2
+# Intento 6 (4.1): SOLO SITL. Hasta ver el marcador el EKF no tiene ayuda horizontal y su
+# inclinación deriva (~0,02°/s): el dron se desplaza ~0,3-0,7 m/s y no llega al punto de
+# enganche. Para llevarlo allí, juego de fuentes 3 = GPS del SITL, seleccionado con el SWD
+# (RC6, función 90 «EKF Pos Source»: RC6 bajo = juego 1 = visión, RC6 alto = juego 3 = GPS).
+# AUD-05 sigue exigiendo el juego 1 (visión); la autora pasa a visión antes de GUIDED.
+RC6_OPTION 90
+EK3_SRC3_POSXY 3
+EK3_SRC3_VELXY 3
+EK3_SRC3_POSZ 1
+EK3_SRC3_VELZ 3
+EK3_SRC3_YAW 1
+# Sin esto (valor por defecto 1) el juego de visión fusionaría también la velocidad del GPS.
+EK3_SRC_OPTIONS 0
