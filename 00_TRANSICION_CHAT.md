@@ -1,392 +1,385 @@
 # Documento de transición entre chats — TFG dron ArUco
 
-**Fecha:** 02/12/2026  
-**Estado al redactarlo:** Fases 0, 1 y 2 cerradas e integradas en `main` (PR #1). La siguiente es la Fase 3.  
-**Uso:** este documento es el contexto inicial para un chat nuevo. **No sustituye la verificación:** antes de actuar, contrasta cada dato con los archivos del repositorio. Si algo no coincide, mandan los archivos.
+**Fecha:** 06/12/2026 (cierre del Chat 2).
+**Estado al redactarlo:** Fases 0 a 4 cerradas e integradas en `main` (PR #1 Fase 2, PR #2 Fase 3, PR #3 Fase 4). La siguiente es la **Fase 5**. No hay rama `Fase-5` todavía.
+**Historia:**
+- el Chat 1 cubrió las Fases 0–2;
+- el Chat 2 cubrió las Fases 3 y 4;
+- este documento sustituye a la versión del 02/12.
 
-**Cómo leer los datos.** Cada dato lleva una etiqueta de procedencia:
+**Uso:** contexto inicial para el Chat 3. **No sustituye la verificación.** Antes de actuar, contrasta cada dato con los archivos del repositorio; si algo no coincide, mandan los archivos y hay que avisar.
+
+**Etiquetas de procedencia:**
 
 | Etiqueta | Significado |
 |---|---|
-| [OBS] | Observado o medido en hardware real: cámara, banco, telemetría del dron |
-| [SITL] | Obtenido en simulación |
-| [CALC] | Calculado a partir de datos observados |
-| [COD] | Leído del código o de un archivo de parámetros |
-| [DEC] | Decisión aprobada por la autora |
-| [PROP] | Propuesta todavía no aprobada |
-| [NV] | No verificado: hay que contrastarlo |
+| [OBS] | Observado o medido en hardware real: cámara, banco, placa, telemetría |
+| [SITL] | Simulación (SITL 4.5.7 en WSL, salvo que se diga otra cosa) |
+| [SINT] | Prueba sintética o unitaria |
+| [CALC] | Calculado a partir de datos |
+| [COD] | Leído del código, de la fuente de ArduPilot o de un archivo de parámetros |
+| [DEC] | Decisión aprobada por la autora (o delegada expresamente por ella) |
+| [PROP] | Propuesta no aprobada |
+| [HIP] | Hipótesis no demostrada |
+| [NV] | No verificado |
 
 ---
 
 ## 1. Contexto general del TFG
-
-### Objetivo
-- **Título del TFG (cabecera de AUD-05):** "Vuelo autónomo y estable de dron en interiores mediante Pixhawk y visión artificial con marcadores ARUCO". Grado en Ingeniería en Electrónica Industrial y Automática (UVa).
-- **Objetivo operativo:** un dron en interior se aproxima a una pared con un marcador ArUco y se detiene a una distancia objetivo de 80 cm ([COD] `DISTANCIA_OBJETIVO_CM = 80.0`). Para ello:
-  - un PC estima la distancia por visión;
-  - el PC envía consignas de velocidad al autopiloto en modo GUIDED;
-  - el PC publica la pose visual al EKF.
-- **Separación de papeles:**
-  - el piloto (la autora) despega, aterriza y puede retomar el control en cualquier momento con el interruptor SWC;
+- **Título (cabecera de AUD-05):** «Vuelo autónomo y estable de dron en interiores mediante Pixhawk y visión artificial con marcadores ARUCO». Grado en Ingeniería en Electrónica Industrial y Automática (UVa).
+- **Objetivo operativo:** el dron, en interior, se aproxima a una pared con un marcador ArUco y se detiene a **80 cm** (`DISTANCIA_OBJETIVO_CM = 80.0` [COD]).
+  - Un PC estima la distancia por visión.
+  - El PC envía consignas de **velocidad** en GUIDED.
+  - El PC publica la pose visual al EKF de la Pixhawk.
+- **Papeles:**
+  - la piloto (la autora) despega, aterriza y retoma el control con el interruptor SWC;
   - el PC solo actúa en GUIDED.
-- **Antecedente:** una etapa anterior ("MEJORANDO TFG", documento de unas 408 páginas) no logró demostrar un vuelo autónomo integrado. La etapa actual exige separar diseño, código, prueba offline, SITL, banco y vuelo, y no presentar como demostrado nada que no lo esté (`00_DOCUMENTO_MAESTRO_TFG_DRON_NUEVO.md` §2).
+- **Antecedente:** la etapa «MEJORANDO TFG» no demostró un vuelo autónomo integrado. Esta etapa separa diseño, código, offline, SITL, banco y vuelo, y no presenta como demostrado nada que no lo esté (`00_DOCUMENTO_MAESTRO_TFG_DRON_NUEVO.md` §2).
+- **No hay ningún vuelo real en esta etapa.** Todo lo de vuelo es SITL.
 
-### Arquitectura
+---
 
+## 2. Estado técnico actual
+
+### 2.1 Arquitectura
 ```
-RunCam Nano 2 ──► TBS Unify 5,8 GHz ──► receptor Skydroid (USB/UVC) ──► PC (OpenCV, índice 0, MSMF, 640×480, ~30 FPS)
-                                                                          │
-                     percepción: ArUco DICT_4X4_50, ID 0, lado 35,8 cm,   │
-                     solvePnP IPPE_SQUARE, filtros MRE/rango/salto, Kalman │
-                                                                          ▼
-                     AUD-05: FSM (BUSQUEDA → VALIDACION → CONTROL_ACTIVO / EMERGENCIA), controlador P
-                                                                          │  MAVLink (DroneKit/pymavlink)
-                                                                          ▼  WiFi ESP8266, UDP 14550
-                     Pixhawk 2.4.8 · ArduCopter V4.5.7 (2a3dc4b7) · F450 ◄── FlySky FS-i6X (piloto)
+RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─► PC Windows 11
+                                                                   │ OpenCV, índice 0, 640×480, ~29–31,5 FPS
+            percepcion.py: ArUco DICT_4X4_50, ID 0, lado 35,8 cm,  │ solvePnP IPPE_SQUARE, filtros MRE/rango/salto,
+            Kalman, D-2 (vídeo perdido), D-5 (≤25°), imagen congelada (iguales_max)
+                                                                   ▼
+            AUD-05: FSM BUSQUEDA → VALIDACION (10 fotogramas) → CONTROL_ACTIVO / EMERGENCIA
+            Control P de la distancia (Kp_z 0,008 (m/s)/cm, máx. 0,30 m/s, objetivo 80 cm), Vy = Vz = 0
+                                                                   │ MAVLink (DroneKit + pymavlink)
+                                                                   ▼ WiFi ESP8266, UDP 14550 (red «DRONE»)
+   SET_POSITION_TARGET_LOCAL_NED (máscara 3527) + VISION_POSITION_ESTIMATE + VISION_SPEED_ESTIMATE
+                                                                   ▼
+            Pixhawk 2.4.8 («Pixhawk1») · ArduCopter V4.5.7 (2a3dc4b7) · F450 QUAD/X ◄── FlySky FS-i6X → FS-iA6B
 ```
+- AUD-05 **no ordena guiñada ni altura**. La altura la mantiene la placa (barómetro); el lateral, la placa con su EKF.
+- La velocidad que publica AUD-05 se **deriva de dos poses consecutivas** [COD].
 
-### Hardware y software
+### 2.2 Hardware
 
-| Componente | Función | Dato |
+| Componente | Dato | Procedencia |
 |---|---|---|
-| F450 | Estructura del cuadricóptero | — |
-| Pixhawk 2.4.8 | Autopiloto | ArduCopter V4.5.7 (2a3dc4b7), reportado como "Pixhawk1" [OBS 30/11] |
-| RunCam Nano 2 + TBS Unify | Cámara FPV y emisor analógico de 5,8 GHz | — |
-| Receptor Skydroid | Recibe el vídeo y lo entrega al PC como cámara USB (UVC) | 640×480; también acepta 352×288; 29–30 FPS reales [OBS 2.1] |
-| ESP8266 | Telemetría WiFi entre el dron y el PC (UDP 14550) | Sustituye a la telemetría de 433 MHz (`COMPONENTES_DRON_ACTUALIZADO.md` §4) |
-| FlySky FS-i6X | Mando del piloto | SWC → CH5: 1000 Stabilize / 1500 AltHold / 2000 Guided. SWD → CH6: 1000/2000. SWA y SWB no mueven ningún canal. Nada mueve CH7 [OBS 30/11] |
-| Marcador ArUco | Referencia visual | `DICT_4X4_50`, ID 0, lado 35,8 cm, impreso en DIN A2, con arrugas; plastificado o brillante [OBS] |
-| PC con Windows 11 | Ejecuta la visión y el control | Python de Anaconda (`C:\ProgramData\Anaconda3\python.exe`); OpenCV contrib 5.0.0.93, numpy 2.2.6 (`requirements.txt`) |
-| WSL2 | Entorno de simulación | Ubuntu-20.04 y Ubuntu-24.04. En la 24.04 hay `~/src/ardupilot` en la etiqueta `Copter-4.5.7` con `build/sitl/bin/arducopter`, además de MAVProxy [OBS 02/12: listado de carpetas; **no se ha ejecutado en este chat**] |
-| Mission Planner | Estación de tierra, `.tlog` y SITL propio | Su SITL es 4.7.3, distinto del firmware del dron |
+| F450, QUAD/X | `FRAME_CLASS 1`, `FRAME_TYPE 1` | [COD .param 04/12] + [OBS] mensajes de arranque |
+| Pixhawk 2.4.8 | ArduCopter V4.5.7 (2a3dc4b7), se identifica como «Pixhawk1» | [OBS] |
+| Batería | 3S1P 4200 mAh 35C. **La placa mide 655 V** (`BATT_VOLT_MULT 4.16E+34`), con umbrales de 4S (`BATT_LOW_VOLT 14.4`, `BATT_CRT_VOLT 14`, `BATT_ARM_VOLT 14.7`) | [OBS 30/11 y 06/12] + [COD] |
+| RunCam Nano 2 + TBS Unify | Vídeo analógico de 5,8 GHz. **Se degrada tras ~15 min con batería en tierra** (detección del 40–75 %) [OBS]; causa probable el calor [HIP] | B4 |
+| Receptor Skydroid | USB-C (UVC), índice 0. Antenas **en «V» hacia arriba**; hasta B1 estuvieron tumbadas | [OBS] |
+| ESP8266 | Telemetría WiFi UDP 14550. Pérdida PC → dron 0,1–0,3 %, dron → PC 0,8–1,3 %, RTT ~50 ms | [OBS] Fase 3 |
+| FS-i6X + FS-iA6B | SWC → CH5: arriba ≈1000 **STABILIZE**, centro ≈1500 **ALT_HOLD**, abajo ≈2000 **GUIDED**. SWD → CH6 (descartado en esta versión). Nada mueve CH7 | [OBS 30/11] + [COD] `FLTMODE1 0`, `FLTMODE4 2`, `FLTMODE6 4` (.param 25/11 y copia del 04/12) |
+| GPS u-blox | Instalado; en interior, 4–7 satélites sin fiabilidad. El EKF no lo usa | [OBS] |
+| Brújula | En la sala de la autora: ±20–40° según la posición, inestable. El rumbo ya no depende de ella | [OBS] A3 |
+| Marcador | ID 0, 35,8 cm, A2. Pendiente de reimprimir sin plastificar (D-3) | [OBS] |
+| PC | Windows 11; Python de Anaconda `C:\ProgramData\Anaconda3\python.exe` (3.11) | [OBS] |
+| WSL2 Ubuntu-24.04 | SITL ArduCopter 4.5.7 (`~/sitl_f3/logs`), arrancado con `herramientas/f3_sitl_wsl.sh` | [OBS] |
+
+### 2.3 Parámetros de la placa (estado tras la Fase 4)
+- Copia anterior a los cambios: `resultados/fase4/Param_Pixhawk_20261204_antes_4-3.param` (local).
+- `Param_Pixhawk_2511.param` (repositorio) es la foto del 25/11 y **ya no refleja la placa**.
+
+| Parámetro | Valor actual | Cambiado en | Motivo |
+|---|---|---|---|
+| `VISO_TYPE` | 1 | B1, 06/12 | R-10, visión por MAVLink |
+| `VISO_DELAY_MS` | 120 | B1 (confirmado en B3) | Retardo medido |
+| `VISO_VEL_M_NSE` | 0,2 | Antes de B4, 06/12 | Ruido lateral medido (B3) |
+| `EK3_SRC1_POSXY` / `VELXY` / `VELZ` | 6 / 6 / 6 | B1 | Visión externa |
+| `EK3_SRC1_POSZ` | 1 | Sin cambio | Barómetro [DEC A-12] |
+| `EK3_SRC1_YAW` | 6 | B1 | Visión [DEC A-12, 05/12] |
+| `EK3_SRC_OPTIONS` | 0 | B1 | No fusionar la velocidad del GPS |
+| `LOG_DISARMED` | 0 | Puesto a 1 en B3 y B4, devuelto a 0 | — |
+| `ARMING_CHECK` | **0** (todas desactivadas) | — | R-34; [PROP] 786430 |
+| `FS_EKF_ACTION` | 1 (LAND) | — | [PROP] valorar 2 (ALT_HOLD) |
+| `FS_GCS_ENABLE` / `FS_THR_ENABLE` | 1 / 1 | — | — |
+| `RC7_OPTION` | 4 (RTL), sin interruptor | — | A-13 |
+| `RC6_OPTION` | 0 | — | SWD descartado |
+| `GUID_OPTIONS` | 0 | — | [PROP] valorar |
+| `COMPASS_*` | Sin tocar | — | Con `YAW=6` la brújula no da el rumbo |
+
+**[NV]** No hay un `.param` completo de la placa **posterior** a los cambios. Es la primera tarea de la Fase 5.
+
+### 2.4 Software y archivos
+
+| Archivo | Función |
+|---|---|
+| `AUD-05_v5.22_vision_externa_candidata.py` | Programa principal (~2800 líneas): FSM, control P, MAVLink, publicación de la pose. **Protegido.** No certificado para vuelo |
+| `percepcion.py` | Única implementación de la percepción (D-4). **Protegido** |
+| `procesar_offline.py` | Reproceso de vídeos. **Protegido** |
+| `test_percepcion.py` | pytest: **117/117** (06/12) [SINT] |
+| `AUD-05 … --test` | **49/49** (06/12) [SINT] |
+| `calibracion_runcam.npz` | Calibración oficial D-0 (SHA `fa1d5267…`); la antigua es `calibracion_runcam_mejorandotfg.npz` |
+| `herramientas/f2_*`, `c3_*` | Fase 2: cadena de imagen, grabación, calibración, pérdida de vídeo |
+| `herramientas/f3_*`, `sitl_consigna_aud05.py` | Fase 3: enlace (R-38), estado, reproducción, SITL WSL, failsafes |
+| `herramientas/f4_camara_virtual.py`, `f4_aud05_sitl.py`, `f4_mando_usb.py` | Fase 4: AUD-05 sin modificar contra SITL con cámara virtual, fallos en la imagen y FS-i6X por USB |
+| `herramientas/f4_sitl_vision.parm`, `f4_sitl_a12_yaw6.parm` | Parámetros **solo de SITL** (en SITL: SWC arriba = LOITER y SWD = fuente GPS; **en la placa no**) |
+| `herramientas/f4_retardo_video.py` | Retardo de la cadena de vídeo |
+| `herramientas/f4_banco_vision.py` | Banco: visión de AUD-05 → placa real **sin órdenes**; se cierra si la placa se arma |
+| `PREPARACION_PRUEBA_FINAL.md` | Lista para la sala final (creada al cerrar la Fase 4) |
+| `resultados/` | **Ignorado por Git**, local: CSV, `.tlog`, `.BIN`, vídeos, calibraciones. Datos privados: **no subir** |
+| Vídeos de las pruebas de la Fase 4 | Fuera del repositorio, en `C:\Users\Manuela\Desktop\PRUEBAS CON CLAUDE!` (también los `.bin` 92 y 93 de la placa) |
+
+**Variables de entorno de AUD-05** [COD]:
+- `AUD05_CONEXION` (por defecto `udpin:0.0.0.0:14550`);
+- `AUD05_RUMBO_NORMAL_PARED_DEG`;
+- `AUD05_CAMARA_OFFSET_X/Y/Z_M`;
+- `AUD05_EKF_ORIGEN_X/Y/Z_WALL_M`;
+- las confirmaciones `AUD05_HABILITAR_VUELO_AUTONOMO`, `_MAVLINK_CONFIG_VALIDADA`, `_VISION_EKF_VALIDADA`, `_MARCO_NED_VALIDADO`, `_EXTRINSECOS_CAMARA_VALIDADOS` y `_EKF_FUSION_CONFIRMADA`.
 
 ---
 
-## 2. Evolución del proyecto
+## 3. Fases realizadas
 
-### Fase 0 — Inventario
+### Fase 0 — Inventario (cerrada)
 - **Documento:** `AUDITORIA_00_INVENTARIO_ACTUALIZADO.md`.
-- **Contenido:** arquitectura, flujo, riesgos preliminares (R-xx) y la numeración oficial de fases (§10):
+- **Contenido:** arquitectura, riesgos R-xx y numeración oficial de fases (§10).
 
-| Fase | Contenido |
+### Fase 1 — Estados, autorización y recuperación (cerrada, Chat 1)
+- **Objetivo:** definir la FSM, la autorización (SWC/GUIDED) y la recuperación.
+- **Documentos:**
+  - `AUDITORIA_01_ESTADOS_AUTORIZACION_RECUPERACION.md`: §16 decisiones A-x, §18 tabla de 18 situaciones, §19 correcciones;
+  - `AUDITORIA_01_REQUISITOS_RIESGOS_ACTUALIZADO.md`.
+- **Código:** correcciones en AUD-05 (26/11): salida de GUIDED sin enclavar ante la intervención de la piloto, disponibilidad en cada ciclo, máscara 3527…
+- **Pruebas:**
+  - [OBS] banco del 30/11: interruptores, telemetría C2, vídeo C3, batería;
+  - [SINT].
+- **Limitaciones:** batería mal medida; deriva del barómetro (> 3 m en banco).
+
+### Fase 2 — Visión y pérdida de ArUco (cerrada, Chat 1; `AUDITORIA_02_VISION.md`)
+- **Objetivo:** medir la percepción real.
+- **Resultados [OBS]:**
+  - 640×480 a ~29 FPS;
+  - nueva calibración D-0, con un sesgo de Z de +0,6–1,3 % (antes +4,7 %);
+  - Z estable en ±1 cm hasta ~33° de giro;
+  - Z peor fuera del eje (+4 % a 45°);
+  - los brillos hunden la detección;
+  - las pérdidas son huecos de 1–3 fotogramas.
+- **Decisiones D-0 a D-5 [DEC].** **Precisión angular no validada.**
+
+### Fase 3 — Comunicaciones, controlador y arquitectura de órdenes (cerrada 03/12, Chat 2; `AUDITORIA_03_COMUNICACIONES_CONTROL.md`)
+- **Objetivo:** aplicar D-1, D-2, D-4 y D-5 y definir la interfaz MAVLink y EKF contra 4.5.7.
+- **Trabajo:**
+  - D-4: AUD-05 usa `percepcion.py`;
+  - D-2 y D-5 en `percepcion.py`;
+  - D-1: 0,5 s con orden 0 y `TIMEOUT_POSE_EXTERNA_S` 0,5;
+  - R-10: `VISO_TYPE` 1 exigido;
+  - A-12: altura del barómetro.
+- **Pruebas y resultados:**
+  - R-38 enlace [OBS]: pérdida baja, rachas de hasta 0,8 s;
+  - R-06 [OBS]: desenchufar el receptor no bloquea `cap.read()` (False en 47 ms);
+  - R-01, máscara 3527, en **SITL 4.5.7** (7/7) [SITL];
+  - `system_status` con failsafes [SITL]: CRITICAL → AUD-05 sin disponibilidad; STANDBY en el suelo, lo que mitiga A-15.
+- **Archivos:** AUD-05, `percepcion.py`, `test_percepcion.py`, `requirements.txt`, herramientas `f3_*`.
+- **Limitación:** nada en vuelo ni con la placa dando órdenes. **Los umbrales de batería de 4S dejarían a AUD-05 sin control** (CRITICAL a ~10 s de armar) [SITL].
+
+### Fase 4 — Pruebas reproducibles (cerrada 06/12, Chat 2; `AUDITORIA_04_PRUEBAS_REPRODUCIBLES.md`)
+**Objetivo:** integración en SITL con fallos y banco sin hélices (fusión y deriva).
+
+**4.1 Lazo cerrado [SITL]:**
+- cámara virtual (trazado de rayos con la calibración D-0) más AUD-05 **sin modificar**;
+- lleva el dron de ~120 a 80 cm y lo mantiene en ±3 cm (25–29 s en GUIDED);
+- aprobados `var_vel` = 20 (`percepcion.py`) y `Kp_z` = 0,008 (AUD-05; antes 0,015);
+- en SITL hizo falta el GPS simulado (SWD) para llegar al punto de enganche, porque sin ayuda horizontal el EKF deriva ~0,3–0,7 m/s;
+- Gazebo descartado [DEC].
+
+**4.2 Fallos en la imagen [SITL]:**
+- D-1 y D-2 funcionan;
+- **imagen congelada:** riesgo real (la lente a 34 cm de la pared). Corregido: `percepcion.py` (`iguales_max`) y AUD-05 `iguales_max=3`, aprobados. 5 fotogramas iguales = `PERDIDA_VIDEO`;
+- **tras una EMERGENCIA sin visión, «velocidad 0» no detiene el dron** (deriva ~0,3 m/s, pared en ~3,7 s) → **[DEC] toma de mando inmediata**;
+- divergencia esporádica de los núcleos del EKF (C2), **sin causa identificada**; no se repitió en C3.
+
+**A-12 (guiñada), [DEC 05/12, delegada en el asistente]: `EK3_SRC1_YAW = 6`.**
+- En SITL arma sin marcador y se alinea de golpe al verlo; ArduCopter compensa el salto [COD].
+- La brújula de interior no es fiable [OBS].
+- Ver la contradicción nº 1 de §6.
+
+**4.3 Banco con el dron real, sin hélices y desarmado [OBS]:**
+
+| Prueba | Resultado |
 |---|---|
-| 0 | Inventario |
-| 1 | Estados, autorización y recuperación |
-| 2 | Visión y pérdida de ArUco |
-| 3 | Comunicaciones, controlador y arquitectura de órdenes |
-| 4 | Pruebas reproducibles (SITL y banco) |
-| 5 | Configuración y dossier |
-| 6 | Validación final |
+| A2, RC4 tras armar | Siempre 1499–1500: el problema de guiñada de 4.1c era de la cadena USB del SITL |
+| A3, brújula (sala de la autora) | ±20–40° según la posición |
+| A4, retardo de vídeo | Mediana 78 ms (cota superior; p10 61, p90 97) |
+| B1 | Parámetros cambiados (§2.3) |
+| B2 | «yaw aligned» + «is using external nav data» a ~1 s. EKF = visión en N/E y guiñada. Z 100,99 ± 0,05 cm con ~100 cm de metro. 0 falsos «congelada» |
+| B3 (mesa movida) | **`VISO_DELAY_MS` 120 correcto** (innovación N sin correlación con la velocidad). Ninguna medida ignorada. **Ruido de la velocidad lateral de la visión σ 0,19 m/s** (temblor de la guiñada de solvePnP × brazo) → `VISO_VEL_M_NSE` 0,2. Pérdidas reales de vídeo breves al sacudir |
+| Barómetro (registro B3) | Deriva térmica de ~2,6 m mientras la placa pasa de 21 a 32 °C; estable tras ~10 min |
+| B4, 1.er intento | **No válido:** detección del 40–75 % con ~15 min de batería (emisor caliente [HIP]). Sin visión sostenida, el EKF se fue metros |
+| B4, 2.º intento | Placa calentada por USB sin batería. Detección ~100 %. Deriva con el marcador tapado: **2–10 cm a 2 s, 6–26 cm a 5 s, 22–71 cm a 10 s** (dron quieto, cota inferior). Posición horizontal perdida (flags 37) a ~7 s. Reconvergencia en ~2 s. Separación inicial del EKF de 0,2–0,4 m los primeros ~10 s |
 
-### Fase 1 — Estados, autorización y recuperación (cerrada)
-**Documentos:**
-- `AUDITORIA_01_ESTADOS_AUTORIZACION_RECUPERACION.md`: §16 decisiones, §18 tabla de las 18 situaciones, §19 correcciones de código.
-- `AUDITORIA_01_REQUISITOS_RIESGOS_ACTUALIZADO.md`: requisitos RQ-xx, riesgos R-xx y bloques C1–C3.
+**Archivos:**
+- `percepcion.py`, AUD-05 (una línea), `test_percepcion.py` (+8);
+- `.gitignore`, `f3_sitl_wsl.sh`;
+- herramientas `f4_*`, `AUDITORIA_04`, `PREPARACION_PRUEBA_FINAL.md`.
 
-**Correcciones en AUD-05 (26/11)** [COD]:
-- GUIDED → AltHold/Stabilize retira el control sin enclavar.
-- Los cambios de modo no reinician la validación.
-- `evaluar_disponibilidad_control` se comprueba en cada ciclo.
-- La visión se sigue publicando en EMERGENCIA.
-- Máscara de consigna 3527 (R-01).
-- Etc. (ver §19).
-- **Pruebas:** `--test` 43/43 y pytest 87/87 según el documento [NV en este chat: no se han vuelto a ejecutar].
-
-**Decisiones [DEC]:**
-
-| Id | Decisión |
-|---|---|
-| A-7 | Resuelta (ver documento) |
-| A-8 | GUIDED cuenta solo si el cambio se observa con el dron armado |
-| A-9 | La causa de salida se clasifica por el modo de destino |
-| A-10 | Intervención del piloto (Stabilize o AltHold) → retira el control sin emergencia. Incidencia → EMERGENCIA enclavada, que se libera llevando SWC a Stabilize o AltHold. Fallo de transporte → solo se libera reiniciando el programa. Ya implementado; sin cambios de código |
-| A-13 | `RC7_OPTION=4` (RTL) en la placa, pero ningún interruptor mueve CH7 |
-| A-15 | Basta con "solo armado". Riesgo aceptado, con la norma operativa de **bajar SWC a GUIDED solo después del despegue manual** |
-
-**Comprobaciones de banco (30/11)** [OBS]:
-- **C2, telemetría:** sesión de 317 s por el ESP8266.
-  - Pérdida dron → PC: 1,42 % (215/15136); un hueco de 101 paquetes.
-  - 1613 B/s (~28 % del enlace); HEARTBEAT con intervalo máximo de 1,9 s.
-  - Con visión a 30 Hz, ocupación estimada ~95 % [CALC].
-  - Pérdida PC → dron: no medible.
-  - ArduPilot deja `drop_rate_comm` a 0 y `RADIO_STATUS` llega todo a ceros.
-- **C3, pérdida de vídeo en OpenCV:**
-  - 5039 lecturas, todas con `ret=True`. La pérdida de vídeo llega como ruido (gris ~28 frente a ~124), sin congelación.
-  - 13 detecciones ArUco espurias.
-  - El marcador real no se detectaba demasiado cerca por las arrugas y la curvatura.
-- **Batería:** 3S a 11,2 V (celdas 3,75/3,76/3,77 V), pero Mission Planner muestra 655,34 V.
-  - `BATT_VOLT_MULT=4.161155E+34` [COD .param]; umbrales de 4S (`BATT_LOW_VOLT=14.4`, `BATT_CRT_VOLT=14`).
-  - **Bloquea cualquier vuelo** (Fase 5).
-- **Otros:** GPS u-blox detectado, sin fix. Altitud de 3,0–3,4 m con el dron sobre una mesa de 0,77 m, es decir, deriva barométrica. FAILSAFE / NO RC con el mando apagado, como se esperaba.
-
-### Fase 2 — Visión y pérdida de ArUco (cerrada; todo en `AUDITORIA_02_VISION.md`)
-
-| Bloque | Resultado |
-|---|---|
-| 2.0 Antecedentes | Extracto del documento MEJORANDO TFG. `Reg3`: Z con mediana de 133,8 cm a 120 cm reales (+11,5 %), solo como indicio. El controlador P quedó elegido en la etapa anterior y **no se reabre** |
-| 2.1 Cadena de imagen [OBS] | Resolución por defecto = 640×480 = la forzada; 29,13 FPS reales. Se descarta que el error viniera de la resolución |
-| 2.2/2.3 de frente [OBS] | 6 distancias entre 71 y 140 cm, detección de ~100 %, ruido de 0,03–0,12 cm. Con la calibración antigua, sesgo de **+4,7 %** (Z = 1,047·real) |
-| Causa del sesgo [OBS]+[CALC] | La calibración antigua (05/10/2026) no cubría la mitad inferior de la imagen. Al recalibrar con `herramientas/f2_calibrar.py`, dos sesiones independientes dan RMS 0,39/0,40 px y fx 305,8/304,7. Al reprocesar los mismos 6 vídeos, el sesgo baja a **+0,6 % a +1,3 %** (≤ 1,5 cm). Se descarta la hipótesis del "1 píxel" de la RunCam, propuesta por otra IA |
-| Incidencia de la herramienta | `cornerSubPix` con ventana fija 11×11 desplazaba las esquinas en tableros pequeños (RMS 3,4 px). Corregido: la ventana es el 40 % del lado del cuadro |
-| Giro [OBS] | Detección ≥ 94 % hasta ~45°. Repetición v2 con la distancia medida: Z estable en ±1 cm entre 0° y ~33°. Los ángulos de la brújula del iPhone no concuerdan con la estimación de imagen a partir de 30° (probable interferencia metálica): **la precisión angular no está validada** |
-| Bordes [OBS] | Desplazamiento lateral bien estimado (141,5 frente a 141 cm; 109 frente a 107 cm). La Z empeora fuera del eje: +0,7 % a ~26°, +4 % a ~45°, +8,6 % a ~49°. Parte podría deberse a la alineación del montaje |
-| Brillo [OBS] | Con la luz del techo reflejándose de frente en el marcador plastificado, la detección cae al 4 % |
-| 2.4 Pérdida [OBS]+[CALC] | La mayoría de las pérdidas son huecos de 1–3 fotogramas. Con la regla actual de AUD-05 (emergencia al primer fotograma perdido), habría 2–13 cortes cada 10 s en estático; con tolerancia de 0,5 s, ninguno. Imagen frente a ruido de vídeo: separables por gris medio y diferencia entre fotogramas. Falsos positivos: ninguno con ID 0 en el ruido; ninguno con 10 fotogramas seguidos. Oclusión con la mano: recuperación inmediata y sin Z válidas erróneas |
-| 2.5 Decisiones [DEC] | Ver §5 de este documento (D-0 a D-5) |
-
-**Calibración oficial** [DEC]:
-- `calibracion_runcam.npz` = sesión `calib_20261202_165822` (SHA `fa1d5267…`).
-- La antigua (SHA `929a1803…`) se conserva como `calibracion_runcam_mejorandotfg.npz`, en el repositorio y en `10. Anexos`.
-
-### Alternativas descartadas
-- **Calibraciones:** la de 14 fotos no se adoptó; se eligió la de 35. Las primeras capturas con la herramienta defectuosa quedan invalidadas.
-- **FlightGear como simulador:** desaconsejado (§7).
-- **Gazebo:** aplazado (§7). No está descartado del todo.
-- **Toma `grab_perd_..._200430`:** eliminada, porque se grabó sin el receptor ni el dron conectados.
+**Estado:** cerrada. **No hay ningún vuelo real.**
 
 ---
 
-## 3. Estado actual
-
-### Terminado y comprobado
-- Fases 0, 1 y 2 documentadas y fusionadas en `main`.
-- Cadena de imagen, calibración nueva, precisión de Z en el centro, comportamiento ante pérdidas y oclusión [OBS].
-- Enlace de telemetría dron → PC medido (C2) [OBS].
-- R-01, prueba B, en **SITL 4.7.3 de Mission Planner** (26/11) [SITL]:
-  - con la máscara 3527, el vehículo siguió +0,30 y −0,30 m/s (+0,279 / −0,310 observados);
-  - con 3559 no se movió;
-  - evaluación 7/7 fases OK.
-  - **No probado en 4.5.7 ni en la Pixhawk.**
-
-### Implementado pero pendiente de validar
-- Correcciones de la Fase 1 en AUD-05: solo pruebas sintéticas (`--test`, pytest); **nada en SITL ni en el dron**.
-- Máscara 3527 en la versión 4.5.7.
-- Publicación de visión externa al EKF: los parámetros del `.param` no están configurados para usarla (ver §9).
-
-### Pendiente de desarrollar (decidido, sin implementar)
-- D-1 (tolerancia de 0,5 s, coordinada con `TIMEOUT_POSE_EXTERNA_S`), D-2 (`PERDIDA_VIDEO`), D-4 (AUD-05 usa `percepcion.py`) y D-5 (Z solo con el marcador a ≤ 25° del eje). Todo para la Fase 3.
-- Pendientes de la Fase 3 según la tabla §18 de la Fase 1:
-  - bloqueo de `cap.read` (R-06);
-  - enlace sin acuse y pérdida PC → dron (R-38);
-  - `system_status` con failsafes en SITL;
-  - R-01 en 4.5.7.
-- Fase 5, antes de cualquier vuelo:
-  - calibración de la medida de batería y umbrales de 3S (R-37, R-53);
-  - RTL sin mando en CH7 (A-13);
-  - configuración del EKF para visión externa (R-10).
-- Reimprimir el marcador (D-3).
-
-### Limitaciones conocidas
-- La Z sobreestima en los bordes de la imagen.
-- La detección se pierde con brillos y con interferencias del vídeo analógico.
-- No hay referencia angular fiable.
-- El enlace es UDP sin acuse.
-- La medida de batería es inválida.
-- Hay deriva barométrica en interior.
-- GPS sin fix en interior.
-
-### Separación de resultados
+## 4. Separación de evidencias
 
 | Ámbito | Qué hay |
 |---|---|
-| **Físico, cámara y banco** | Fase 2 completa; C1–C3; lectura de interruptores; batería; parámetros leídos de la placa |
-| **Físico, vuelo** | **Ninguno en esta etapa.** No hay vuelo autónomo demostrado |
-| **SITL** | R-01, prueba B, y telemetría a 4 Hz, solo en SITL 4.7.3 (26/11). Hay registros de chats anteriores en WSL (`SITL15_*`, `SITL16_*`, `TFG_RESPALDO_SITL`) **[NV: no revisados]** |
-| **Sintético** | `--test` 43/43, pytest 87/87 (según el documento de la Fase 1) |
+| **Físico, vuelo** | **Nada** |
+| **Físico, banco** | Fase 2 (cámara); C1–C3 y el enlace R-38 (Fase 3); RC4, brújula de la sala de la autora, retardo de vídeo, fusión de la visión en la placa, `VISO_DELAY_MS`, ruido de la velocidad, deriva sin marcador, deriva del barómetro, calor del emisor (Fase 4) |
+| **SITL 4.5.7** | R-01 (3527), `system_status`, lazo cerrado de AUD-05, fallos en la imagen, EMERGENCIA sin visión, A-12 con `YAW=6` |
+| **SITL 4.7.3 (Mission Planner)** | R-01, prueba B (Fase 1) |
+| **Sintético** | `--test` 49/49, pytest 117/117 (06/12) |
 
 ---
 
-## 4. Archivos y estructura del repositorio
+## 5. Decisiones
 
-| Archivo | Para qué sirve |
-|---|---|
-| `00_DOCUMENTO_MAESTRO_TFG_DRON_NUEVO.md` | Objetivo, rigor, arquitectura conceptual, principios de desarrollo. **Leer primero** |
-| `README.md` | Entrada al repositorio. **Desactualizado:** las casillas de estado no reflejan las Fases 1 y 2 |
-| `AUDITORIA_00_INVENTARIO_ACTUALIZADO.md` | Inventario, riesgos preliminares y numeración oficial de fases |
-| `AUDITORIA_01_REQUISITOS_RIESGOS_ACTUALIZADO.md` | Requisitos RQ-xx (§16), riesgos R-xx (§17), R-01 a R-05, `.param`, comunicaciones, C1–C3 |
-| `AUDITORIA_01_ESTADOS_AUTORIZACION_RECUPERACION.md` | FSM, decisiones A-x, tabla de 18 situaciones (§18), correcciones de código (§19). Ojo: §4–§13 describen el código **anterior** |
-| `AUDITORIA_02_VISION.md` | Fase 2 completa, decisiones D-0 a D-5 y notas para la Fase 3 |
-| `COMPONENTES_DRON_ACTUALIZADO.md` | Inventario de hardware |
-| `AUD-05_v5.22_vision_externa_candidata.py` | Programa principal, unas 2800 líneas: visión, FSM, control P, MAVLink, publicación de pose. No certificado para vuelo |
-| `percepcion.py` | Percepción extraída de AUD-05 (calibración, detección, validación, Kalman). Referencia de visión (D-4) |
-| `test_percepcion.py` | Pruebas de `percepcion.py` (pytest) |
-| `procesar_offline.py` | Procesa vídeo grabado con `percepcion.py` y genera `registro.csv`. Opciones `--calibracion`, `--lado-cm`, `--id`, `--fps`, `--salida` |
-| `calibracion_runcam.npz` / `calibracion_runcam_mejorandotfg.npz` | Calibración oficial nueva / antigua |
-| `Param_Pixhawk_2511.param` | Parámetros de la placa (25/11) |
-| `requirements.txt` | numpy, opencv-contrib-python y pytest. DroneKit/pymavlink no aparecen [NV] |
-| `herramientas/sitl_consigna_aud05.py` | Prueba B de R-01 en SITL (`--ensayo`, `--capturar`, `--evaluar`). Nunca arma ni cambia de modo |
-| `herramientas/c3_opencv_perdida_video.py` | Registro de `cap.read` por fotograma (C3) |
-| `herramientas/f2_1_cadena_imagen.py` | Resolución y FPS reales (2.1) |
-| `herramientas/f2_grabar.py` | Grabación FFV1 sin pérdidas: `ETIQUETA [duracion] [indice]` |
-| `herramientas/f2_calibrar.py` | Calibración con cobertura 3×3, fotos guardadas y `--desde CARPETA`. No sobrescribe la calibración oficial |
-| `antecedentes/` | Extracto del documento MEJORANDO TFG, `calibracion.py` antiguo, `Reg3_SINCELO_Controlador_P.txt` |
-| `resultados/` | **Ignorado por Git (`.gitignore`), solo local, ~1,3 GB**: `.tlog`, CSV de C3 y SITL, vídeos y procesados de la Fase 2, carpetas de calibración. Contiene datos privados (fotos con personas, `.tlog`). **No subir** |
+### 5.1 Aprobadas [DEC]
 
-**Leer antes de trabajar:**
-1. el documento maestro;
-2. este documento;
-3. `AUDITORIA_02_VISION.md` §2.5;
-4. `AUDITORIA_01_ESTADOS_AUTORIZACION_RECUPERACION.md` §16, §18 y §19;
-5. `AUDITORIA_01_REQUISITOS_RIESGOS_ACTUALIZADO.md` R-01 y §13;
-6. el código de AUD-05 que se vaya a tocar.
-
----
-
-## 5. Decisiones técnicas que deben respetarse
-
-### Restricciones de trabajo de la autora [DEC]
-- Cambios mínimos.
-- Nada de auditorías generales ni de repetir pruebas.
-- No inventar resultados ni convertir datos sintéticos en evidencia.
-- Distinguir dato observado, generado, transmitido y calculado.
-- No declarar "COHERENTE" sin evidencia.
-- Respuestas breves y prácticas.
-- **No modificar `AUD-05_v5.22_vision_externa_candidata.py`, `percepcion.py` ni `procesar_offline.py` sin aprobación expresa.**
-- **No transmitir consignas de movimiento, no armar, no cambiar de modo, no despegar ni aterrizar.** Eso lo hace la autora, incluso en SITL salvo que lo autorice.
-- Datos privados (`.tlog`, capturas con GPS, fotos con personas): nunca al repositorio público.
-- Antes de cambiar código: proponer, esperar la aprobación y después aplicar.
-
-### Decisiones de la Fase 2 (implementar en la Fase 3) [DEC]
-
-| Id | Decisión |
-|---|---|
-| D-0 | Calibración nueva oficial (SHA `fa1d5267…`) |
-| D-1 | Tolerancia a la pérdida de visión en CONTROL_ACTIVO = **0,5 s (15 fotogramas)**. Durante el hueco se ordena **velocidad 0**, nunca una pose antigua. Si se supera → EMERGENCIA, como ahora. **Acoplada** a `TIMEOUT_POSE_EXTERNA_S = 0.25` (AUD-05 líneas 981–988), que hoy cortaría el control a los 0,25 s: hay que ajustar los dos juntos |
-| D-2 | Pérdida de vídeo: gris medio < 60 **o** diferencia con el fotograma anterior > 20 → motivo `PERDIDA_VIDEO`; se descartan las detecciones de ese fotograma; cuenta como pérdida dentro de D-1 |
-| D-3 | Marcador sin plastificar ni satinar, plano y sobre soporte rígido; reimprimir. Mientras tanto se usa el actual. Evitar luz cenital de frente |
-| D-4 | `percepcion.py` es la única implementación de referencia; AUD-05 debe usarla (cierra RQ-47). Retirar o actualizar `MTX_RUNCAM_CALIBRADA`/`DIST_RUNCAM_CALIBRADA` (líneas 102–110), que tienen escrita la calibración antigua; hoy solo sirven de respaldo y para las pruebas internas |
-| D-5 | Z válida solo si el centro del marcador está a ≤ 25° del eje óptico en horizontal (atan(x/z)). Si no, cuenta como pérdida (D-1) |
-
-### No modificar sin motivo
-- FSM y reglas de la tabla §18 de la Fase 1 (A-8, A-9, A-10, A-15).
-- Validación con 10 fotogramas.
-- Filtros MRE ≤ 8 px, 20–250 cm y salto ≤ 40 cm.
-- Controlador P (`Kp_z = 0.015`, máximo 0,30 m/s, objetivo 80 cm).
-- Máscara 3527.
-- Liberación del fallo de transporte solo reiniciando el programa.
-
-### No dar por resuelto
-- R-01 en 4.5.7.
-- R-10 (`VISO_TYPE=0`, `EK3_SRC1_POSXY=3`).
-- Batería (R-37, R-53).
-- R-06 (bloqueo de `cap.read`).
-- R-38 (UDP sin acuse).
-- R-42 (el EKF puede dar posición válida durante unos 7–10 s sin visión).
-- `system_status` con failsafes.
-- Precisión angular.
-- Z en los bordes.
-
-### Evitar complejidad
-- Principios del documento maestro (§8): nada de capas o supervisores sin función demostrable, ni variantes de archivos, ni reabrir decisiones.
-
----
-
-## 6. Estado de GitHub (verificado el 02/12/2026)
-
-| Elemento | Estado |
-|---|---|
-| Rama activa local | `main` (7f3b355), sincronizada con `origin/main` |
-| Ramas | `main`, `Fase-2` (cbe9894, también en remoto) |
-| Último merge | **PR #1** "Merge pull request #1 from manuela1ticon19/Fase-2" → la Fase 2 está integrada en `main` |
-| Commits | `7f3d6aa` Initial → `93354c6` README → `cf95f30` upload → `ceb5ff6` "Actualizacion TFG hasta 1 fase" → `cbe9894` "Fase 2 completada" → `7f3b355` merge |
-| Árbol de trabajo | Limpio al revisar; este documento es nuevo y no está confirmado en Git |
-| CLI `gh` | No instalada en Git Bash: no se pudo listar los PR desde la terminal |
-
-**Procedimiento observado** (es la práctica seguida, no una norma escrita):
-- La Fase 1 se confirmó directamente en `main`.
-- La Fase 2 se trabajó en una rama `Fase-2`, que la autora confirmó y fusionó mediante PR en GitHub.
-- **Siguiente trabajo:** crear `Fase-3` desde `main` actualizado.
-- Commits y push solo cuando la autora lo pida.
-
----
-
-## 7. Próxima fase: Fase 3 — Comunicaciones, controlador y arquitectura de órdenes
-
-**Objetivo:** que AUD-05 aplique las decisiones de la Fase 2 y que la interfaz MAVLink y EKF quede definida contra la versión 4.5.7, para poder probarla en la Fase 4.
-
-**Tareas** (de la tabla §18 y de AUDITORIA_02 §2.5):
-1. Implementar D-1 junto con `TIMEOUT_POSE_EXTERNA_S`, D-2, D-4 y D-5, con pruebas sintéticas que las cubran.
-2. Comprobar R-01 (máscara 3527) en **SITL 4.5.7**.
-3. Definir los mensajes y parámetros EKF para visión externa (R-10: `VISO_TYPE`, `EK3_SRC1_*`). Se documentan; la placa no se cambia sin autorización.
-4. Bloqueo de `cap.read` (R-06).
-5. Pérdida PC → dron y enlace sin acuse (R-38, C2).
-6. `system_status` con failsafes en SITL.
-
-**Dependencias:**
-- D-4 conviene hacerlo antes de D-1, D-2 y D-5, para no implementarlas dos veces.
-- R-01, R-03 y R-04 se abordan juntos (§10 del inventario).
-- Los parámetros de batería y del EKF de la placa son de la Fase 5, pero bloquean el vuelo.
-
-**Revisar antes de tocar código:**
-- la FSM de AUD-05 (líneas ~250–450);
-- `PublicadorVisionExterna.publicar` (~970–1020);
-- `cargar_calibracion_optica` (~708);
-- las diferencias entre los validadores de AUD-05 (`salto_max`) y de `percepcion.py` (`vel_max_cm_s · dt`);
-- las pruebas `--test` y `test_percepcion.py`.
-
-**Plataforma de simulación, propuesta pendiente de confirmar [PROP]:**
-- Fase 4 con SITL 4.5.7 en WSL Ubuntu-24.04, Mission Planner como estación de tierra y para los `.tlog`, y MAVProxy para simular los interruptores (`rc 5 …`).
-- AUD-05 recibiría como visión las grabaciones reales de la Fase 2.
-- Gazebo 3D se decidiría en la Fase 5, según la viabilidad del vuelo real; FlightGear no se usaría.
-- La autora valora tener algo visual para el tribunal. La propuesta para eso:
-  - vídeo del vuelo real sincronizado con la pantalla de AUD-05 y la gráfica de Z;
-  - SITL en Mission Planner para los fallos.
-- **La autora no ha confirmado esta propuesta.**
-
----
-
-## 8. Instrucciones de trabajo para el nuevo asistente
-1. Lee el documento maestro, este documento y las secciones indicadas en §4. Comprueba `git status`, la rama y el último commit.
-2. Verifica contra los archivos cada dato que vayas a usar. Si no coincide, avisa y manda el archivo.
-3. **No modifiques nada** hasta presentar un diagnóstico y un plan, y recibir la aprobación. Los archivos protegidos (AUD-05, `percepcion.py`, `procesar_offline.py`) necesitan aprobación expresa.
-4. Propón los cambios mínimos, con las líneas afectadas, la prueba que lo demuestra y el riesgo.
-5. Documenta en un archivo de la fase (p. ej. `AUDITORIA_03_*.md`), siguiendo el estilo de `AUDITORIA_02_VISION.md`: tabla de resultados, etiqueta de procedencia y conclusión. Las decisiones se anotan solo cuando la autora las aprueba.
-6. No repitas pruebas ni análisis ya hechos (Fase 2, R-01 en 4.7.3, C1–C3). Los resultados están en `resultados/` (local).
-7. Python: `& "C:\ProgramData\Anaconda3\python.exe"`, con `$env:PYTHONIOENCODING="utf-8"`. No uses `python -I` (no encuentra cv2).
-8. Escribe en español, de forma breve y práctica. Explica los pasos físicos con detalle cuando la autora deba hacer una prueba.
-
----
-
-## 9. Dudas, contradicciones y datos no confirmados
-
-| # | Asunto | Detalle |
+| Id | Decisión | Dónde |
 |---|---|---|
-| 1 | §19 de la Fase 1 dice "siguen sin corregir R-01 (máscara)" | Pero R-01 consta corregido a 3527 en el inventario, en los requisitos y en el código ([COD] `0b0000110111000111` = 3527). Probablemente §19 se refiere a la falta de validación en 4.5.7. Hay que aclararlo en el documento |
-| 2 | Tabla §18 de la Fase 1, filas 5, 6 y 16 | Remiten a la "Fase 2". Las filas 5 y 6 ya tienen decisión (D-1, D-2), pero la tabla no se ha actualizado. La fila 16 (degradación de la visión) solo está cubierta en parte por D-5: **no hay decisión explícita** |
-| 3 | `.param` del 25/11 | `VISO_TYPE=0` y `EK3_SRC1_POSXY/VELXY=3` (GPS), mientras AUD-05 publica visión externa (`EKF_EXTERNAL_NAV_VALUE=6`). No se ha verificado si la placa coincide hoy con el archivo |
-| 4 | `ALTURA_CENTRO_ARUCO_M = 1.5` en AUD-05 | Las pruebas usaron el centro del marcador a 0,93 m. La altura de la instalación de vuelo no está decidida |
-| 5 | SITL en WSL | Hay un binario 4.5.7 y registros SITL15/16 de chats anteriores, no revisados ni ejecutados aquí. La prueba B se hizo en SITL 4.7.3 de Mission Planner, no en el de WSL |
-| 6 | Resultados de pruebas sintéticas (43/43, 87/87) | Constan en el documento de la Fase 1; no se han vuelto a ejecutar en este chat |
-| 7 | `requirements.txt` | No incluye DroneKit/pymavlink, que AUD-05 y `sitl_consigna_aud05.py` usan |
-| 8 | Ángulos de la repetición v2 | La brújula y la imagen no concuerdan a partir de 30°. Precisión angular no validada |
-| 9 | Z en los bordes | No se puede separar el error óptico de una posible desalineación de la línea de 93 cm |
-| 10 | Antecedentes MEJORANDO TFG | Se conocen por un extracto generado con ChatGPT, no cotejado con el original |
-| 11 | README | Desactualizado |
-| 12 | `ESTADO_PROYECTO.md` | Propuesto en el documento maestro §9; no existe |
-| 13 | Parte de este documento se basa en el resumen de la primera mitad del chat | Los datos de C2, C3 y banco están además escritos en `AUDITORIA_01_REQUISITOS_RIESGOS_ACTUALIZADO.md`: si hay discrepancia, manda ese archivo |
+| A-7 | SWC: arriba Stabilize, centro AltHold, abajo Guided | AUDITORIA_01_ESTADOS §16 |
+| A-8 | GUIDED cuenta solo si el paso se observa con el dron armado | §16 |
+| A-9 | La salida de GUIDED se clasifica por el modo de destino | §16 |
+| A-10 | Intervención → retira el control sin emergencia; incidencia → EMERGENCIA enclavada; fallo de transporte → reiniciar | §16 |
+| A-13 | `RC7_OPTION 4` sin interruptor: no hay RTL por mando | §16 |
+| A-15 | Disponibilidad «solo armado». Norma: bajar SWC a GUIDED **después** del despegue (mitigado por STANDBY en el suelo [SITL]) | §16, AUDITORIA_03 §3.9 |
+| D-0 | Calibración oficial (SHA `fa1d5267…`) | AUDITORIA_02 |
+| D-1 | 0,5 s de tolerancia (por tiempo) con orden 0; después, EMERGENCIA | AUDITORIA_02 / 03 |
+| D-2 | Vídeo perdido: gris < 60 o diferencia > 20 | AUDITORIA_02 / 03 |
+| D-3 | Reimprimir el marcador sin plastificar (**pendiente de hacer**) | AUDITORIA_02 |
+| D-4 | `percepcion.py` es la única percepción | AUDITORIA_03 |
+| D-5 | Z válida solo a ≤ 25° del eje en horizontal | AUDITORIA_03 |
+| Fase 3 | `VISO_TYPE` 1; altura del barómetro (`POSZ` 1); pose sin inventar durante el hueco de D-1 | AUDITORIA_03 |
+| Fase 4 | `var_vel` 20; `Kp_z` 0,008; `iguales_max=3`; Gazebo no; toma de mando inmediata ante EMERGENCIA o pérdida; **A-12 = `YAW` 6**; `VISO_DELAY_MS` 120; `VISO_VEL_M_NSE` 0,2 | AUDITORIA_04 |
+| Fases | **El vuelo real se hace en la Fase 5** (autora, 06/12). La Fase 6 es la validación final y el dictamen | Este documento |
+
+### 5.2 No modificar sin motivo
+- FSM y tabla §18.
+- 10 fotogramas de validación (`FRAMES_VALIDACION_REQ`).
+- Filtros MRE ≤ 8 px, 20–250 cm y salto ≤ 40 cm.
+- `Kp_z` 0,008 y máximo de 0,30 m/s.
+- Máscara 3527.
+- D-1 a D-5.
+- `iguales_max=3`.
+- Liberación del fallo de transporte solo reiniciando.
+
+### 5.3 Abiertas: revisar con la autora antes de implementar
+1. **Batería (R-37, R-53):** `BATT_VOLT_MULT` y umbrales de 3S. **Bloquea el vuelo** y la disponibilidad de AUD-05.
+2. **`ARMING_CHECK`:** 0 → [PROP] 786430 (todo salvo VisOdom, que impediría armar sin marcador).
+3. **`FS_EKF_ACTION`:** 1 (LAND) o [PROP] 2 (ALT_HOLD) cuando el EKF pierde la posición.
+4. **`GUID_OPTIONS`** [PROP] valorar.
+5. **RTL en CH7 (A-13):** dejar sin mando o retirar `RC7_OPTION`.
+6. **`COMPASS_USE`** y calibración: la brújula no da el rumbo (`YAW=6`). Decidir si se deja como está.
+7. **Despegue sin ayuda horizontal:** desde el suelo el marcador no se ve (aparece con la cámara a ≳ 0,6 m a 1,2 m de la pared [CALC]). En el dron real no hay GPS útil ni SWD: la piloto sube en ALT_HOLD corrigiendo a mano. Margen frente a la pared por decidir.
+8. **Procedimiento ante la pérdida del marcador:** tiempo de reacción de la piloto (medirlo); EMERGENCIA → ALT_HOLD en 1–2 s.
+9. **`Kp_z` con el retardo real** entre orden y movimiento (solo medible en vuelo).
+10. **D-5 vertical** [PROP de la Fase 3] y norma de entrar en GUIDED con la cámara a ≈ 1,2–1,8 m.
+11. **Filtro de salto de guiñada** [PROP de la Fase 3], solo si hiciera falta.
+12. **Origen del EKF** (AUDITORIA_01_REQUISITOS §14): en el banco, la posición local apareció sin «Set EKF Origin» [OBS]. No comprobado en vuelo ni en GUIDED real.
+13. **Referencia de altura:** ¿se reinicia al armar? [NV]; no se pudo comprobar en la fuente.
+14. **Procedimiento térmico [PROP]:** placa por USB ≥ 15 min; batería poco antes de volar; ≥ 20 s de visión antes de armar.
+
+### 5.4 Riesgos y limitaciones conocidos
+- Sin visión, el dron deriva: cota inferior de 6–26 cm a 5 s en el banco, ~0,3 m/s en SITL. Sin estacionario posible sin otro sensor.
+- Barómetro: deriva térmica de metros hasta estabilizarse.
+- Emisor de vídeo: degradación con el calor en tierra [HIP].
+- Brillos y analógico: pérdidas de detección.
+- Z en los bordes; precisión angular no validada.
+- Ruido de la velocidad lateral de la visión (σ 0,19 m/s).
+- UDP sin acuse (rachas de 0,8 s).
+- Divergencia de los núcleos del EKF (SITL, sin causa).
+- `ARMING_CHECK 0`.
+- AUD-05 no certificado.
 
 ---
 
-## Anexo — Prompt maestro para el nuevo chat
-(Se reproduce también en la conversación de traspaso.)
+## 6. Contradicciones y datos no verificados
 
+| # | Asunto | Estado / propuesta |
+|---|---|---|
+| 1 | AUDITORIA_03 §3.6 **descarta** la guiñada de la visión desde el despegue («el EKF no tendría guiñada»); AUDITORIA_04 la **adopta** (`YAW=6`) | La Fase 4 aportó el motivo: arma y se alinea [SITL+COD], y la brújula falla [OBS]. **Propuesta:** añadir en AUDITORIA_03 §3.6 y en la fila A-12 de AUDITORIA_01_ESTADOS §16 una nota «superado por la decisión del 05/12 (AUDITORIA_04)» |
+| 2 | La fila A-12 de AUDITORIA_01_ESTADOS §16 dice «guiñada pendiente» | Igual que la nº 1 |
+| 3 | Inventario §10: la Fase 5 es «configuración y dossier… verificaciones en tierra», sin vuelo; la autora indica que **el vuelo es de la Fase 5** | Se aplica la indicación de la autora. **Propuesta:** nota en el §10 del inventario, con aprobación |
+| 4 | `00_TRANSICION_CHAT` anterior: `Kp_z` 0,015 y «no modificar» | Superado: 0,008 aprobado en 4.1 |
+| 5 | `Param_Pixhawk_2511.param` en el repositorio frente a la placa actual | Desactualizado. Guardar un `.param` nuevo en la Fase 5 |
+| 6 | `README.md` | Desactualizado: las casillas no reflejan las Fases 1–4. Propuesta: actualizarlo al cerrar la Fase 5 |
+| 7 | AUDITORIA_03 §3.6: «rumbo de pared con guiñada de la visión = convención, p. ej. 0» | Se usa **180** en SITL y en el banco; es coherente con el marco de la cámara virtual |
+| 8 | En el banco, el SWD no se usó, pero en el SITL sí (`f4_sitl_vision.parm`) | Solo SITL; en la placa `RC6_OPTION 0` y SWD descartado |
+| 9 | Reinicio de la referencia de altura al armar | [NV] |
+| 10 | Causa de la degradación del vídeo | [HIP] calor del emisor; no aislada |
+| 11 | La altura real del marcador en la sala final | Debe ser **1,50 m** (`ALTURA_CENTRO_ARUCO_M`). Las pruebas de banco lo pusieron a 0,93 m, compensando en `--origen` |
+
+---
+
+## 7. Git (verificado el 06/12/2026)
+- **Rama local:** `main` (`a4756da`, merge de la PR #3 de Fase-4), sincronizada con `origin/main`.
+- **Ramas:** `main`, `Fase-2`, `Fase-3`, `Fase-4`, locales y remotas. **`Fase-5` no existe.**
+- **Procedimiento:** cada fase en su rama desde `main`; commit, push y PR solo cuando la autora lo pide; la autora fusiona en GitHub.
+- **No** hacer merges, borrar ramas ni operaciones que puedan perder cambios.
+
+---
+
+## 8. Plan de inicio de la Fase 5 (propuesta, no ejecutada)
+**Objetivo:** dejar la placa, el procedimiento y la instalación **listos para volar con seguridad** y hacer los **primeros vuelos reales**: manual primero, después con AUD-05. Generar la configuración de referencia y el dossier técnico.
+
+| # | Tarea | Depende de | Prueba / evidencia | Criterio de terminado |
+|---|---|---|---|---|
+| 5.1 | Guardar el `.param` actual de la placa | — | Archivo `.param` | Coincide con §2.3 |
+| 5.2 | Batería: `BATT_VOLT_MULT`/`AMP_PERVLT` y umbrales de 3S | 5.1 | Banco: tensión de Mission Planner frente al polímetro | Error < 0,1 V; sin failsafe a los 2 min armado en tierra **sin hélices** |
+| 5.3 | Decidir `ARMING_CHECK`, `FS_EKF_ACTION`, `GUID_OPTIONS`, RTL en CH7 y `COMPASS_USE` | 5.1 | Decisión documentada | Parámetros escritos y releídos |
+| 5.4 | Instalación final: marcador a 1,50 m, punto de despegue y medidas para AUD-05 | Sala disponible | Fotos (privadas) y medidas | Variables de entorno anotadas |
+| 5.5 | Comprobaciones en la sala sin hélices: brújula (verificación) y `f4_banco_vision.py` | 5.4 | CSV y capturas | Detección ~100 %, Z = metro ±3 cm, EKF sano |
+| 5.6 | Procedimiento de vuelo escrito: calentamiento, arranque, despegue en ALT_HOLD, entrada en GUIDED, salida y emergencias | 5.3–5.5 | Documento revisado por la autora | Aprobado |
+| 5.7 | Vuelo manual en la sala (ALT_HOLD), **sin AUD-05 dando órdenes** (AUD-05 solo publicando la visión) | 5.2, 5.6 | `.BIN`, vídeo | Estacionario controlable; tiempo de reacción medido; deriva sin marcador medida |
+| 5.8 | Primer vuelo con AUD-05 en GUIDED | 5.7 | `.BIN`, vídeo, registro de AUD-05 | Aproximación a 80 cm, o abortado con la toma de mando; resultados etiquetados [OBS] |
+| 5.9 | Dossier y configuración de referencia | Todo | Documento | Para la Fase 6 |
+
+**No repetir:** retardo, `VISO_DELAY_MS`, ruido de la velocidad, deriva del barómetro en el banco, D-1/D-2/congelada en SITL y R-01 en SITL.
+
+---
+
+## 9. Instrucciones de trabajo para el asistente
+1. Lee, en este orden:
+   1. este documento;
+   2. el documento maestro;
+   3. `AUDITORIA_04` (sobre todo 4.4);
+   4. `PREPARACION_PRUEBA_FINAL.md`;
+   5. `AUDITORIA_03` (resumen y §3.6, §3.9);
+   6. `AUDITORIA_01_ESTADOS` §16 y §18.
+   Comprueba `git status`, la rama y el último commit.
+2. Contrasta cada dato con los archivos; si no coincide, avisa.
+3. **No modifiques nada** sin presentar antes el diagnóstico y el plan y recibir la aprobación. AUD-05, `percepcion.py` y `procesar_offline.py` requieren aprobación **expresa**.
+4. **No armes, no envíes órdenes de movimiento, no cambies de modo, no despegues ni aterrices**: lo hace la autora. Los parámetros de la placa los escribe la autora con los pasos que le des.
+5. Distingue siempre [OBS], [SITL], [SINT], [CALC], [COD], [DEC], [PROP] y [HIP]. No atribuyas resultados de SITL al dron real.
+6. No repitas pruebas acreditadas ni reabras decisiones sin un motivo concreto.
+7. Cambios mínimos; no dupliques documentación: la Fase 5 se documenta en un `AUDITORIA_05_*.md`.
+8. Datos privados (`resultados/`, `.tlog`, `.BIN`, fotos, vídeos) **nunca** al repositorio.
+9. Python: `& "C:\ProgramData\Anaconda3\python.exe"`; `$env:PYTHONIOENCODING="utf-8"`.
+10. Español, breve y práctico. Para las pruebas físicas: pasos completos, autocontenidos y con cronograma (la autora graba la pantalla).
+
+---
+
+## Anexo — Prompt para el Chat 3
 ```
-Hola. Continúo el desarrollo de mi TFG (dron F450 + Pixhawk ArduCopter 4.5.7 que se aproxima a una pared con un marcador ArUco, visión en PC con OpenCV, control externo en GUIDED). El repositorio es la carpeta abierta en VS Code.
+Hola. Continúo el desarrollo de mi TFG: un dron F450 con Pixhawk 2.4.8 (ArduCopter 4.5.7) que, en interior, se aproxima a una pared con un marcador ArUco y se detiene a 80 cm. La visión se procesa en un PC (OpenCV, percepcion.py + AUD-05_v5.22_vision_externa_candidata.py), que publica la pose al EKF de la Pixhawk (VISO_TYPE=1, EK3_SRC1 POSXY/VELXY/VELZ=6, POSZ=1 barómetro, YAW=6 visión) y envía consignas de velocidad en GUIDED por MAVLink sobre WiFi (ESP8266, UDP 14550). La piloto (yo) despega, aterriza y retoma el control con el interruptor SWC (arriba STABILIZE, centro ALT_HOLD, abajo GUIDED). El repositorio es la carpeta abierta en VS Code.
+
+Estado: Fases 0 a 4 cerradas y fusionadas en main (Fase 4: SITL en lazo cerrado, inyección de fallos y banco con el dron real sin hélices). NO hay ningún vuelo real todavía. Empieza la FASE 5: configuración de la placa, preparación de la instalación final, procedimiento y primeros vuelos reales (manual y después con AUD-05), con su dossier técnico. La Fase 6 será la validación final y el dictamen de riesgos.
 
 Antes de hacer nada:
-1. Lee, en este orden: 00_DOCUMENTO_MAESTRO_TFG_DRON_NUEVO.md, 00_TRANSICION_CHAT.md, AUDITORIA_02_VISION.md (sobre todo §2.5), AUDITORIA_01_ESTADOS_AUTORIZACION_RECUPERACION.md (§16, §18, §19) y AUDITORIA_01_REQUISITOS_RIESGOS_ACTUALIZADO.md (R-01 y §13).
-2. Usa 00_TRANSICION_CHAT.md como contexto inicial, NO como sustituto de la verificación: contrasta con los archivos reales cada dato que vayas a usar y señala cualquier discrepancia (mandan los archivos).
-3. Comprueba el estado real de Git: rama activa, último commit, ramas locales y remotas, cambios sin confirmar.
-4. Identifica la siguiente fase (según la documentación debería ser la Fase 3 — Comunicaciones, controlador y arquitectura de órdenes) y sus objetivos, tareas y dependencias, y revisa las partes del código de AUD-05 afectadas.
-5. Preséntame un DIAGNÓSTICO breve (estado verificado, discrepancias encontradas, dudas) y un PLAN DE TRABAJO para la fase, por pasos, indicando qué archivos tocarías y cómo se probaría cada cambio.
+1. Lee, en este orden: 00_TRANSICION_CHAT.md (contexto completo, decisiones, abiertas, contradicciones y plan propuesto de la Fase 5), 00_DOCUMENTO_MAESTRO_TFG_DRON_NUEVO.md, AUDITORIA_04_PRUEBAS_REPRODUCIBLES.md (sobre todo 4.4 y la sesión B de 4.3), PREPARACION_PRUEBA_FINAL.md, AUDITORIA_03_COMUNICACIONES_CONTROL.md (resumen, §3.6 y §3.9) y AUDITORIA_01_ESTADOS_AUTORIZACION_RECUPERACION.md (§16 y §18). Revisa las partes de AUD-05 que afecten a lo que propongas.
+2. Usa 00_TRANSICION_CHAT.md como contexto inicial, NO como sustituto de la verificación: contrasta cada dato con los archivos y señala las discrepancias (mandan los archivos).
+3. Comprueba Git: rama activa, último commit, ramas locales y remotas y cambios sin confirmar. La Fase 5 se desarrolla en una rama Fase-5 creada desde main (pregúntame antes de crearla).
+4. Preséntame un DIAGNÓSTICO breve (estado verificado, discrepancias, dudas) y un PLAN DE TRABAJO de la Fase 5 por pasos: qué decisiones necesitas de mí (batería, ARMING_CHECK, FS_EKF_ACTION, GUID_OPTIONS, RTL en CH7, COMPASS_USE, despegue sin ayuda horizontal, margen frente a la pared, procedimiento ante la pérdida del marcador), qué archivos o parámetros tocarías, qué pruebas haría yo y con qué criterio se da cada tarea por terminada.
 
 Reglas:
 - No modifiques, crees ni borres ningún archivo, ni hagas commits, hasta que apruebe el plan.
 - AUD-05_v5.22_vision_externa_candidata.py, percepcion.py y procesar_offline.py solo se tocan con mi aprobación expresa.
-- No transmitas consignas de movimiento, no armes, no cambies de modo ni ejecutes despegues o aterrizajes (ni siquiera en SITL salvo que yo lo autorice); eso lo hago yo.
-- No inventes resultados; distingue observado (hardware), SITL, sintético, calculado y propuesto. No atribuyas al dron real resultados de SITL.
-- No repitas pruebas o auditorías ya hechas ni reabras decisiones aprobadas (D-0 a D-5, A-7 a A-15) sin un motivo concreto.
-- Cambios mínimos, sin arquitecturas ni capas nuevas innecesarias.
-- No subas datos privados (resultados/, .tlog, fotos) al repositorio.
-- Respuestas en español, breves y prácticas.
+- No transmitas consignas de movimiento, no armes, no cambies de modo ni ejecutes despegues o aterrizajes (ni siquiera en SITL salvo que yo lo autorice); eso lo hago yo. Los parámetros de la placa los escribo yo siguiendo tus pasos.
+- No inventes resultados; distingue observado (hardware), SITL, sintético, calculado, propuesto e hipótesis. No atribuyas al dron real resultados de SITL.
+- No repitas pruebas o auditorías ya hechas ni reabras decisiones aprobadas (D-0 a D-5, A-7 a A-15, A-12 = guiñada de la visión, Kp_z 0,008, iguales_max=3, VISO_DELAY_MS 120, VISO_VEL_M_NSE 0,2) sin un motivo concreto.
+- Cambios mínimos, sin arquitecturas ni capas nuevas innecesarias; no dupliques documentación (la Fase 5 va en AUDITORIA_05_*.md).
+- No subas datos privados (resultados/, .tlog, .BIN, fotos, vídeos) al repositorio.
+- Commits y push solo cuando yo lo pida; nada de merges ni de borrar ramas.
+- Para cada prueba física dame instrucciones completas, autocontenidas y con cronograma exacto (grabo la pantalla).
+- Respuestas en español, breves y prácticas. Explícame las decisiones técnicas con claridad.
+
+Evidencias que debe dejar cada tarea: archivo .param tras cada cambio, CSV/.BIN/vídeo identificados por fecha y nombre (guardados fuera del repositorio), y una entrada en AUDITORIA_05 con la etiqueta de procedencia, el resultado y la conclusión.
 ```
