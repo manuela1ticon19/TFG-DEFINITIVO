@@ -1,0 +1,8 @@
+# Fase 5 — Comparación de leyes de control, bloque B: perturbación constante hacia la pared. SOLO SITL.
+# Se carga el último, después de los demás .parm:
+#   wsl -d Ubuntu-24.04 -- bash herramientas/f3_sitl_wsl.sh herramientas/f4_sitl_vision.parm herramientas/f4_sitl_a12_yaw6.parm herramientas/f5_sitl_como_placa.parm herramientas/f5_sitl_viento.parm
+# SIM_WIND_DIR es la dirección DE DONDE viene el viento (SIM_Aircraft.cpp: el vector se invierte,
+# «wind_ef = -wind_ef»). La pared está al norte: viento del sur (180°) = empuja hacia la pared.
+SIM_WIND_SPD 1
+SIM_WIND_DIR 180
+SIM_WIND_TURB 0
