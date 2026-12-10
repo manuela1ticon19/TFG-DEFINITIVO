@@ -7,6 +7,11 @@
 - el Chat 2 cubrió las Fases 3 y 4;
 - este documento sustituye a la versión del 02/12.
 
+**Actualización del 10/12/2026:**
+- La **Fase 5** está en curso en la rama `Fase-5` (commit `9b82865`, subido a GitHub): placa configurada, pruebas en casa sin hélices hechas y procedimientos del laboratorio escritos. Detalle en `AUDITORIA_05_CONFIGURACION_VUELO.md` y `PREPARACION_PRUEBA_FINAL.md`.
+- Pendiente: los vuelos en el laboratorio (5.5–5.8).
+- Empieza en paralelo la **redacción de la memoria** (§10). Las secciones 2–9 siguen describiendo el estado a 06/12; ante cualquier duda, mandan las auditorías.
+
 **Uso:** contexto inicial para el Chat 3. **No sustituye la verificación.** Antes de actuar, contrasta cada dato con los archivos del repositorio; si algo no coincide, mandan los archivos y hay que avisar.
 
 **Etiquetas de procedencia:**
@@ -354,6 +359,154 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 8. Datos privados (`resultados/`, `.tlog`, `.BIN`, fotos, vídeos) **nunca** al repositorio.
 9. Python: `& "C:\ProgramData\Anaconda3\python.exe"`; `$env:PYTHONIOENCODING="utf-8"`.
 10. Español, breve y práctico. Para las pruebas físicas: pasos completos, autocontenidos y con cronograma (la autora graba la pantalla).
+
+---
+
+## 10. Memoria del TFG (desde el 10/12/2026)
+**Objetivo:** reescribir la memoria a partir de la primera versión, incorporando todo lo hecho que sirva al objetivo final.
+- **Rigor máximo** (Grado en Ingeniería en Electrónica Industrial y Automática, UVa): nada que no esté 100 % comprobado, sin dar nada por hecho y sin exageraciones (es la crítica central de los tutores).
+- Lo que esté pendiente del laboratorio se marca para que la autora lo **resalte en el Word**. Después solo habrá que añadir o cambiar según los resultados.
+
+### 10.1 Forma de trabajar [DEC 10/12]
+- **Un chat nuevo por bloque de trabajo.** Primero el índice; después, sección a sección.
+- El asistente propone el texto en el chat, con la **fuente y la etiqueta** de cada dato ([OBS], [SITL], [SINT], [CALC], [COD]…). La autora lo pasa al Word ella misma, con sus imágenes y su formato. **El asistente nunca genera ni modifica el .docx.**
+- **Qué se conserva:** contar lo que no funcionó o no se hizo sin darle demasiado peso (la memoria no debe quedar enrevesada), pero sin suprimir información útil.
+- **No se menciona** el crecimiento del código hasta unas 6000 líneas durante la etapa con ChatGPT: decisión de la autora.
+- **Entrega:** junto a la memoria, una **subcarpeta de archivos** con solo los que respaldan algo citado en la memoria (selección al final, sin enviar archivos «por enviar»).
+- **Estructura:** la de la primera versión, que sigue la de TFG públicos de la UVa. Los preliminares (resumen, abstract, palabras clave) van al principio. El resumen se reescribe ya en una versión provisional y se cierra tras el laboratorio.
+
+### 10.2 Historia del proyecto (cronología corregida por la autora)
+1. **TFG predecesor de un compañero (TFG-I-3341):** intento sin gran éxito. De él viene la «plataforma heredada».
+2. **Etapa con la Raspberry Pi 2:** los tutores solo le enseñaron el dron y le dieron la Raspberry Pi para ver qué conseguía. La autora desarrolló un programa con ella.
+3. **Paso al procesamiento fuera del dron:** después le dieron todos los componentes y vio que otras opciones eran mejores (calidad de imagen, tiempos de respuesta). Hay que decidir el nivel de detalle con datos de la 1.ª versión.
+4. **Primera versión propia de la memoria** (`memoria/TFG 1 VERSION.docx`, fechada en septiembre de 2026):
+   - control fuera del dron con P + Kalman;
+   - ensayos de banco P/PI/PID;
+   - el vuelo final choca en ALT_HOLD antes de llegar a GUIDED.
+5. **Revisión de los tutores** (`memoria/TRAS REVISION CON LOS TUTORES.md`).
+6. **MEJORANDO TFG, con Gemini Pro:** documento de ~408 págs. con pruebas y análisis, del que salió un código.
+   - `antecedentes/Extracto_fiel_MEJORANDO_TFG_actualizado.docx` es un extracto de ese documento, generado después con ChatGPT.
+   - La comparación de los ensayos de controladores se hizo con Gemini: `memoria/Comparación Global de Ensayos TFG Controladores Gemini.md`.
+7. **ChatGPT Go** (7 chats, 06–21/11/2026; `Escritorio\CHATS CHATGPT\*.md`, ~21 MB): siguió trabajando el código salido de MEJORANDO TFG. **No están analizados**; se consultan con búsquedas concretas cuando una sección lo pida.
+8. **Etapa actual con Claude** (Fases 0–5, `AUDITORIA_00`–`05`): AUD-05 de 1463 líneas, `percepcion.py`, SITL en lazo cerrado, banco y preparación del vuelo.
+
+**Para la memoria [DEC]:** esquema breve de la evolución: TFG predecesor → Raspberry Pi → 1.ª versión → versión definitiva.
+
+### 10.3 Fuentes
+| Fuente | Dónde | Uso |
+|---|---|---|
+| Primera versión | `memoria/TFG 1 VERSION.docx`; PDF en `Escritorio\TRABAJO DE FIN DE GRADO 71170301K\` | Estructura y texto que se conserva |
+| Revisión de los tutores | `memoria/TRAS REVISION CON LOS TUTORES.md` (correo de Jaime Duque, entregas 1–6 y comentarios del Word) | **Cada crítica debe quedar respondida** |
+| Comparación P/PI/PID (Gemini) | `memoria/Comparación Global de Ensayos TFG Controladores Gemini.md`. Conclusiones: entregable 5, línea ~2006 | Ensayos de banco de la 1.ª versión |
+| Evidencias de la 1.ª versión | `Escritorio\TRABAJO DE FIN DE GRADO 71170301K\10. Anexos\` (84 archivos) | `Reg3/4/5_*` (`.bin`, `.txt`, `.png`), `Comparativa_LazoCerrado_P_PI_PID.py`/`.png`, `verificacion_sistematica.py`, `simulacion_sitl_avanzada*.py`, `tfg_dron_final*.py`, vídeos de FASE 2 y 3 |
+| Vídeos de la 1.ª versión | Misma carpeta: `Controlador P .mp4`, `Grabación CON FALLO 2026-10-04…`, `Grabación SIN FALLO 2026-10-05…` | Verlos con la autora antes de citarlos |
+| MEJORANDO TFG (~408 págs.) | Fuera del repositorio; resumen en `antecedentes/` y en el documento maestro §7 ter | Pedir a la autora la parte concreta que haga falta |
+| Etapa actual | `AUDITORIA_00`–`05`, código, pruebas, `resultados/` (privado), vídeos en `PRUEBAS CON CLAUDE!` | Fuente principal de resultados |
+
+**Cautela clave de los ensayos P/PI/PID de la 1.ª versión** (comparación de Gemini, entregable 5, por verificar contra los `.bin` antes de redactar):
+- En los 5 ensayos la Pixhawk estuvo **siempre en STABILIZE**. El cambio de modo apuntaba a LOITER (`FLTMODE6` = 5) y se rechazó por falta de GPS. Por tanto, **la placa ignoró las órdenes de Python**: los ensayos **no comparan el comportamiento de P, PI y PID en lazo cerrado**.
+- Sí muestran:
+  - los subsistemas en banco;
+  - las vibraciones (< 0,11 m/s²);
+  - el orden de los motores debido a la inclinación propia del dron y a los integradores internos de la placa;
+  - los fallos de implementación: al PI le falta Δt y se satura (*windup*); el «PID» es en realidad un PD unas 30 veces más débil;
+  - la vulnerabilidad `else: pass`: retiene distancias falsas de hasta 1177 cm.
+- Los comentarios 1 y 2 del Word de la autora tratan esto:
+  - `FLTMODE6` ya está corregido: 4 = GUIDED, [OBS] en la Fase 5;
+  - repetir el PID ya no tiene sentido sin cerrar el lazo.
+
+### 10.4 Índice propuesto (v2, 10/12; pendiente de aprobación)
+**Leyenda:**
+- ✅ demostrado (entre corchetes, de dónde sale el dato);
+- 🟨 PENDIENTE (resaltar en el Word);
+- ➕ nuevo;
+- ✏ de la 1.ª versión, corregir;
+- ✂ de la 1.ª versión, resumir.
+
+**Preliminares:**
+- Agradecimientos.
+- Resumen / Palabras clave / Abstract / Keywords ✏. Versión provisional ya: validación parcial, sin afirmar vuelo autónomo. 🟨 Cerrar tras el laboratorio.
+- Índices.
+
+**1. Introducción**
+- 1.1 Contexto y motivación ✏
+- 1.2 Antecedentes: TFG predecesor (TFG-I-3341) y plataforma heredada ✏
+- 1.3 Evolución del proyecto ➕: esquema breve (predecesor → Raspberry Pi → 1.ª versión → definitiva) y por qué cambió cada cosa.
+- 1.4 Objetivos ✏, con un criterio comprobable cada uno.
+- 1.5 Metodología (validación por niveles: offline → simulación → banco → vuelo; etiquetas de evidencia) y estructura de la memoria ➕
+
+**2. Fundamentos teóricos**
+- 2.1 Multirrotor ✂
+- 2.2 Localización en interiores sin GPS y elección del ArUco ✂
+- 2.3 Visión: cámara, calibración, PnP, reproyección ✏
+- 2.4 Kalman ✏, sin «zero lag», «latencia nula» ni «neutraliza».
+- 2.5 ArduPilot: EKF3 y fuentes externas ➕
+- 2.6 MAVLink y DroneKit ✂
+
+**3. Planteamiento del sistema: qué tenemos y qué vamos a hacer** ➕
+- 3.1 Escenario y tarea; papel de la piloto y del PC.
+- 3.2 Flujo de la información, con esquema y retardos medidos ✅.
+- 3.3 Control en cascada de la Pixhawk: lazo interno (velocidad angular → ángulo) y externos (velocidad → posición, altura), con los parámetros reales ✅ [`.param`].
+- 3.4 Dónde entra el PC: lazo externo P de distancia y pose visual al EKF.
+- 3.5 Qué controla cada eje.
+- 3.6 Modos y reparto de autoridad (SWC/SWD).
+
+**4. Arquitectura hardware y comunicaciones**
+- 4.1 Plataforma heredada y componentes ✏
+- 4.2 De la Raspberry Pi al procesamiento fuera del dron ✂. Breve, con los datos de la 1.ª versión.
+- 4.3 Telemetría: 433 MHz → WiFi (ESP8266) ✏, más las medidas de la Fase 3 ✅.
+- 4.4 Vídeo FPV ✏, más el retardo medido ✅.
+- 4.5 Montaje y medidas ✅
+
+**5. Percepción visual (`percepcion.py`)**
+- 5.1 Calibración ✅
+- 5.2 Detección y pose ✏
+- 5.3 Validación de medidas ➕: reproyección, rango, salto, ángulo, vídeo perdido, imagen congelada.
+- 5.4 Kalman ✏
+- 5.5 Evaluación offline ✅ [Fase 2]
+- 5.6 Limitaciones
+
+**6. Control y seguridad (AUD-05)**
+- 6.1 Estructura del programa (sin historia de líneas)
+- 6.2 Máquina de estados ➕
+- 6.3 Pose al EKF
+- 6.4 Ley de control P y saturación
+- 6.5 Condiciones de actuación y cierre seguro ✅
+- 6.6 Configuración de la placa y failsafes ✅
+- 6.7 Pruebas automatizadas ✅ [SINT]
+
+**7. Validación experimental y resultados**
+- 7.1 Metodología y niveles de evidencia.
+- 7.2 Ensayos de la 1.ª versión y diagnóstico ✏: banco y vuelo; qué demostraron y qué no; tabla «problema → causa → cambio → dónde se verifica».
+- 7.3 Comparación de leyes de control P/PI/PID ✏:
+  - modelo simplificado (`Comparativa_LazoCerrado_P_PI_PID.py`, por verificar);
+  - ensayos de banco (lazo no cerrado, §10.3);
+  - barrido de `Kp_z` en el SITL de la arquitectura definitiva ✅ [SITL].
+  - 🟨 Decisión: ¿comparar PI/PD en el SITL? Requiere aprobar un cambio en AUD-05.
+- 7.4 Offline ✅
+- 7.5 Comunicaciones ✅
+- 7.6 SITL en lazo cerrado ✅
+- 7.7 Inyección de fallos ✅
+- 7.8 Banco con el dron real ✅
+- 7.9 Puesta a punto (Fase 5) ✅
+- 7.10 🟨 Laboratorio (5.5, 5.7a, 5.7, 5.8)
+- 7.11 Qué está demostrado y qué no ➕
+
+**8. Presupuesto y planificación** ✏ (Gantt con todas las etapas)
+
+**9. Conclusiones y trabajo futuro** 🟨 (tabla de cumplimiento por objetivo)
+
+**Referencias. Anexos:**
+- catálogo de los archivos entregados;
+- parámetros de la placa;
+- procedimientos de prueba;
+- reproducción del SITL;
+- código.
+
+### 10.5 Pendiente
+- Aprobación del índice v2.
+- ~~Añadir `memoria/` a `.gitignore`~~: hecho el 10/12 (contiene fotos y la revisión de los tutores; repositorio privado, pero se mantiene la regla de no subir fotos).
+- Normativa o plantilla de la EII, si existe.
 
 ---
 
