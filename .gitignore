@@ -8,3 +8,6 @@ resultados/fase2/_diag_*.png
 
 # Registro que AUD-05 escribe junto a su archivo al ejecutarse (main)
 registro_failsafe_dryrun.txt
+
+# Memoria del TFG: Word con fotos, revisión de los tutores y análisis previos (privado)
+memoria/

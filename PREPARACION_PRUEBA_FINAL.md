@@ -122,6 +122,10 @@ $env:PYTHONIOENCODING="utf-8"; & "C:\ProgramData\Anaconda3\python.exe" herramien
 ```
 La herramienta se cierra sola al armar (es su protección): no se arma mientras está abierta.
 
+**Cable USB:** el del kit (corto) basta. El USB solo se usa en 5.5, sin hélices, y para descargar el `.BIN`; **en vuelo el dron va solo por la WiFi** y el portátil se queda a ≥ 2 m.
+- El portátil cerca del dron solo afectaba a la brújula (ruido magnético en A3), que no se usa: `COMPASS_USE` 0 y guiñada de la visión.
+- Si se quiere el portátil lejos también en 5.5, la herramienta funciona por la WiFi (`--conexion udpin:0.0.0.0:14550`) con Mission Planner cerrado.
+
 **Brújula:** no se verifica. Con `COMPASS_USE` 0 y la guiñada de la visión (A-12), no influye.
 
 **Terminado si:**

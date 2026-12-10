@@ -364,6 +364,7 @@ Evidencias:
 - **Batería 1:** tras un día entero en el cargador del kit, 11,7 V (3,90 / 3,90 / 3,96 V por celda). Una carga completa son 12,6 V (4,20 por celda) en unas 6 h, según el manual.
 - **Batería 1, +1,5 h de carga vigilada (08/12, 13:07):** 11,8 V (3,92 / 3,92 / 3,97). Solo sube 0,1 V en 1,5 h y la diferencia entre celdas llega a 0,05 V. Conclusión: con este cargador no llega a carga completa; no se sigue cargando con él.
 - **Batería 2:** 11,3 V (3,75 / 3,78 / 3,77).
+- **Batería 1, tras las sesiones 2–4 (09/12, tarde):** 1 h en el cargador del kit y se queda en **11,59–11,6 V**, sin subir. Se cumple el criterio de parar («sin subida en 1 h»). Se deja de cargar con este cargador; las dos baterías se cargan con el balanceador del técnico antes de volar.
 - **Interpretación [HIP]:** o el cargador no está cargando (fuente USB débil o cargador averiado), o las celdas están dañadas por la descarga profunda. Una LiPo dañada pierde capacidad, cae más de tensión con carga y tiene riesgo de hinchado e incendio.
 - **Decisión de procedimiento [PROP]:**
   - no cargar sin vigilancia;
