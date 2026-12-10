@@ -1,0 +1,35 @@
+# Fase 5 — SITL configurado COMO LA PLACA REAL (AUDITORIA_05, D4, D5, D11-D13). Se carga después de
+# f4_sitl_vision.parm y f4_sitl_a12_yaw6.parm, y la herramienta se lanza con --pared 2.1 (marcador
+# visible desde el suelo, como D7 en la sala):
+#   wsl -d Ubuntu-24.04 -- bash herramientas/f3_sitl_wsl.sh herramientas/f4_sitl_vision.parm herramientas/f4_sitl_a12_yaw6.parm herramientas/f5_sitl_como_placa.parm
+# Así el procedimiento es el del vuelo real: despegue en ALT_HOLD con visión, GUIDED con el SWC
+# y el SWD como parada de emergencia. Sin GPS ni LOITER.
+# SWC arriba = LOITER (SOLO SITL; en la placa es STABILIZE). Cambio del 10/12 tras P-1b/P-2: en ALT_HOLD,
+# colocarse con el mando USB a la altura y distancia de entrada a GUIDED era muy difícil (deriva y altura
+# variable). LOITER usa la POSICIÓN DE LA VISIÓN (EK3_SRC1_POSXY 6), no GPS: mantiene posición y altura
+# para colocarse. El despegue sigue en ALT_HOLD y la fase medida (GUIDED) es la misma que en la placa.
+FLTMODE1 5
+# SWD = parada de emergencia de los motores (D11), como en la placa. Sustituye a RC6_OPTION 90
+# (cambio de fuente del EKF a GPS, solo SITL en la Fase 4).
+RC6_OPTION 31
+# Failsafes y GUIDED como en la placa (D4, D5).
+FS_THR_ENABLE 3
+FS_GCS_ENABLE 5
+GUID_TIMEOUT 1
+# D12 y D13.
+ANGLE_MAX 2000
+PILOT_SPEED_UP 50
+# Visión como en la placa (Fase 4, B3). Añadido tras el vuelo P-1 del 10/12: con los valores por
+# defecto del SITL (VISO_VEL_M_NSE 0,1), el EKF se desvió ~0,3 m en lateral respecto a la visión
+# en estacionario [SITL, 00000048.BIN]. El retardo real de la cadena del SITL es menor que 120 ms
+# (no hay vídeo analógico); se usa el de la placa por concordancia.
+VISO_DELAY_MS 120
+# Vuelo P-1e (10/12, 00000059.BIN) [SITL]: la velocidad que deriva AUD-05 de la pose (diferencia
+# entre fotogramas a ~20 Hz) tenía en vuelo desviación típica de 0,9 / 1,9 / 2,0 m/s (N/E/D) y picos
+# de 14 m/s; con 0,2 m/s declarados, el EKF la creía, la altura del EKF se quedó en 0,77 m con 1,21 m
+# reales y saltó el failsafe del EKF (LAND). Se declara 1,0 m/s: altura sobre todo del barómetro
+# y la IMU. En la placa sigue 0,2 hasta comprobarlo [PROP].
+# Con 1,0 (vuelo 17:15, 00000061.BIN) la velocidad de la visión seguía con desviación de 2,8 m/s
+# (E y D) y la altura del EKF se separaba hasta 0,6 m de la real: se sube al máximo del parámetro
+# (5,0), con lo que el EKF casi solo usa la posición de la visión, el barómetro y la IMU.
+VISO_VEL_M_NSE 5.0

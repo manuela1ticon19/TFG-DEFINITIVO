@@ -1,0 +1,5 @@
+# Fase 5 — 5.10, bloque 2 (validación realista de la ley elegida). SOLO SITL. Se carga el último:
+#   wsl -d Ubuntu-24.04 -- bash herramientas/f3_sitl_wsl.sh herramientas/f4_sitl_vision.parm herramientas/f4_sitl_a12_yaw6.parm herramientas/f5_sitl_como_placa.parm herramientas/f5_sitl_alt_hold.parm
+# Deshace la ayuda de colocación del bloque 1: SWC arriba vuelve a STABILIZE, como en la placa.
+# Despegue y colocación en ALT_HOLD (SWC centro) y GUIDED (SWC abajo), igual que en el laboratorio.
+FLTMODE1 0

@@ -29,6 +29,15 @@ for extra in "$@"; do
   DEFAULTS="$DEFAULTS,$RUTA"
 done
 echo "Parámetros: $DEFAULTS"
+# Fase 5: el SITL relee los parámetros por defecto ~20 veces al arrancar y leerlos de /mnt/c
+# (disco de Windows) es lento: con 5 archivos, Mission Planner se cansaba de esperar el HEARTBEAT.
+# Se copian, en el mismo orden (el último valor manda), a un único archivo en el disco de WSL.
+mkdir -p "$DIR"
+LOCAL="$DIR/parametros_sitl.parm"
+: > "$LOCAL"
+IFS=',' read -ra LISTA <<< "$DEFAULTS"
+for f in "${LISTA[@]}"; do printf '\n# --- %s\n' "$f" >> "$LOCAL"; tr -d '\r' < "$f" >> "$LOCAL"; done
+DEFAULTS="$LOCAL"
 # Fase 4, 4.2F: rumbo inicial del dron en el SITL (grados), p. ej. SITL_RUMBO=30. Por defecto 0 (mirando a la pared).
 echo "Rumbo inicial: ${SITL_RUMBO:-0}°"
 mkdir -p "$DIR" && cd "$DIR"
@@ -43,6 +52,7 @@ echo "  Mando USB:       tcp:$IP:5765 (f4_mando_usb.py)"
 PID=$!
 trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null; echo "SITL cerrado."; exit 0' INT TERM
 echo "SITL en marcha (pid $PID). Registro: $DIR/sitl.log. Ctrl+C para cerrar."
-tail -n +1 -f "$DIR/sitl.log" --pid=$PID || true
+# «Loaded defaults» se repite en cada relectura: se oculta en pantalla (queda en sitl.log).
+tail -n +1 -f "$DIR/sitl.log" --pid=$PID | grep --line-buffered -v "^Loaded defaults" || true
 wait $PID 2>/dev/null || true
 echo "El SITL ha terminado (código $?). Últimas líneas del registro:"; tail -5 "$DIR/sitl.log"

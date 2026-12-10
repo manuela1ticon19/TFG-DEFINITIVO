@@ -393,3 +393,323 @@ Evidencias:
 - ~~Pesar el dron~~: 1212 g (09/12), ancla de ~10 kg suficiente.
 - Medidas de la sala: espacio libre frente a la pared y altura del techo.
 - Comprobar `BATT_VOLT_MULT` con un multímetro en el XT60, a la vez que «Calced» (5.4 A), y cargar las baterías con el cargador del técnico.
+
+## 5.10 Comparación de leyes de control P / PI / PD / PID sobre el mismo modelo dinámico (SITL) — preparación (10/12/2026)
+**Motivo:** responder a la crítica del tutor: «comparar de forma sistemática un P, PI/PID filtrado u otras estrategias sobre el mismo modelo dinámico».
+- Los 5 ensayos de banco de la 1.ª versión **no sirven para esa comparación**: la Pixhawk estuvo en STABILIZE e ignoró las órdenes de Python (`00_TRANSICION_CHAT.md` §10.3).
+- Un banco nuevo tampoco serviría: con el dron sujeto, la distancia no cambia y el lazo de distancia no se cierra.
+
+**Autorización:** la autora aprueba el plan («sí, prepara todo»): herramienta en `herramientas/`, AUD-05 sin modificar, 2 vuelos por ley y bloque opcional de viento.
+
+**Herramientas [COD]:**
+- `herramientas/f5_leyes_control.py`:
+  - ley `LeyControl`: Δt real, anti-windup por integración condicional con |I| ≤ 0,10 m/s, derivada filtrada (velocidad del Kalman de `percepcion.py`) y saturación ±0,30 m/s, como AUD-05;
+  - modelo del SITL;
+  - ajuste de ganancias;
+  - análisis;
+  - `--prueba`: 11/11.
+- `herramientas/f4_aud05_sitl.py --ley P|PI|PD|PID`: sustituye **solo dentro de su proceso** la ley de `ejecutar_paso_logico`.
+  - AUD-05 sigue decidiendo el estado, la autorización, la saturación y el 0 en los huecos (D-1).
+  - `--ley P` deja la ley de AUD-05 tal cual y solo registra.
+  - Registra `resultados/fase5/leyes_<ley>_<fecha>.csv` con la **distancia real lente-pared (SIM_STATE)** en cada ciclo.
+  - Comprobado sin SITL [SINT]: con P, la orden coincide con AUD-05 (100 cm → 0,16 m/s); con PD, 0,17 m/s (0,22 − 0,05); en un hueco, 0; con PI, integra con Δt real.
+  - `AUD-05 --test` 49/49; AUD-05 sin cambios (`git diff` vacío).
+- `herramientas/f5_sitl_viento.parm` (bloque B): `SIM_WIND_SPD` 1 m/s y `SIM_WIND_DIR` 180.
+  - [COD] `SIM_Aircraft.cpp`: el vector de viento se invierte (`wind_ef = -wind_ef`), así que la dirección es «de donde viene». Viento del sur → empuja hacia la pared (norte).
+  - Se comprobará en el registro.
+
+**Modelo del SITL [CALC sobre SITL]:** orden → retardo d → primer orden τ → velocidad, identificado con los vuelos de la Fase 4 (registro de AUD-05, `Z_Cand` frente a la orden enviada).
+
+| Vuelo | d | τ | Error RMS del modelo |
+|---|---|---|---|
+| Intento 12 (29 s) | 0,45 s | 0,20 s | 1,25 cm |
+| 4.1c-5 (25 s) | 0,20 s | 0,45 s | 1,74 cm |
+
+- Retardo efectivo total ≈ 0,65 s en los dos, coherente con los ~0,7 s de la Fase 4.
+
+**Ajuste con criterio común [CALC]:** mínimo IAE (30 s desde 122 cm) en el peor de los dos modelos, con distancia mínima ≥ 75 cm en ambos, ruido de medida σ 0,3 cm y 15 Hz.
+
+| Ley | Kp (m/s)/cm | Ki (m/s)/(cm·s) | Kd (m/s)/(cm/s) | IAE (cm·s) | z mín. A / B (cm) | Actividad de la orden (m/s) |
+|---|---|---|---|---|---|---|
+| P (AUD-05) | 0,008 | — | — | 63,4 | 76,6 (peor) | 0,0005 |
+| P óptimo del modelo | 0,0075 | — | — | 63,3 | 77,4 / 77,6 | 0,0005 |
+| PI | 0,008 | 0,0001 | — | 68,4 | 76,3 / 76,7 | 0,0005 |
+| PD | 0,011 | — | 0,0025 | 59,0 | 78,8 / 78,8 | 0,0020 |
+| PID | 0,014 | 0,0002 | 0,004 | 62,5 | 78,3 / 78,8 | 0,0030 |
+
+**Lectura [CALC]: solo predicción del modelo, no resultado.**
+- **PI:** el criterio elige una Ki casi nula. Cualquier integral apreciable aumenta el sobrepaso y empeora el IAE. Es lo esperable con una planta que ya integra (velocidad → posición).
+- **PD:** algo mejor (IAE −7 %, ~2 cm menos de sobrepaso), con **4 veces más actividad de la orden**: amplifica el ruido.
+- **Diferencias pequeñas:** en régimen todas quedan en 80,0 ± 0,1 cm.
+- **Lo que el modelo no capta:** no reproduce la oscilación de ±2,2 cm medida en el SITL (intento 12). Eso es lo que se mide en los vuelos.
+
+**Ensayo [SITL], pendiente:**
+- **Bloque A:** las 4 leyes × 2 vuelos, en orden P, PI, PD, PID, PID, PD, PI, P. Mismo procedimiento que el intento 12: `--solo-gas`, LOITER con GPS, SWD a visión, GUIDED 30 s.
+- **Bloque B (opcional):** P y PI con viento, 2 vuelos cada una.
+- **Análisis:** `python herramientas/f5_leyes_control.py analizar resultados/fase5/leyes_*.csv`.
+- **Alcance:** el SITL no tiene el ruido de la cámara analógica ni las vibraciones. El resultado vale para el modelo dinámico, no para el dron real.
+
+**Cambio del ensayo a petición de la autora (10/12): SITL configurado como la placa real [DEC].** Así el procedimiento de la simulación es el mismo que el del vuelo (concordancia entre simulación y vuelo real), en vez de la ayuda de LOITER con GPS de la Fase 4.
+- `herramientas/f5_sitl_como_placa.parm`, cargado después de `f4_sitl_vision.parm` y `f4_sitl_a12_yaw6.parm` (guiñada de la visión, A-12):
+  - `FLTMODE1` 0 (SWC arriba = STABILIZE);
+  - `RC6_OPTION` 31 (SWD = parada de emergencia, D11);
+  - `FS_THR_ENABLE` 3, `FS_GCS_ENABLE` 5 y `GUID_TIMEOUT` 1 (D4, D5);
+  - `ANGLE_MAX` 2000 y `PILOT_SPEED_UP` 50 (D12, D13).
+- `f4_aud05_sitl.py --pared 2.1`: la pared a 2,10 m del centro del dron, con la lente a 2,00 m.
+  - Comprobado [SINT] con el render y `percepcion.py`: marcador detectado 15/15 a 2,10 m desde el suelo y durante todo el ascenso (d de +0,05 a −1,4 m, guiñada ±3°).
+  - A 1,90 y 2,00 m hay alturas sin detección (0–10/15).
+  - La distancia es mayor que en la sala (D7: 1,70–1,80 m) porque la cámara virtual está posada a otra altura. Lo que se reproduce es la condición «marcador visible desde el suelo».
+- **Procedimiento:**
+  - despegue en **ALT_HOLD con visión** y el mando con los 4 ejes (sin `--solo-gas` ni GPS);
+  - GUIDED 30 s sin tocar nada;
+  - ALT_HOLD → aterrizaje.
+  - El SWD no se toca salvo emergencia.
+- **Consecuencias:**
+  - la aproximación empieza en ~200 cm en vez de 122 cm: más tramo saturado a 0,30 m/s, igual para todas las leyes;
+  - el modelo de ajuste (identificado con LOITER y `ANGLE_MAX` 3000) se mantiene, porque a ≤ 0,30 m/s el límite de inclinación no actúa [HIP, se comprobará con los vuelos];
+  - la guiñada de la visión en el SITL no se ha volado nunca con el marcador visible desde el suelo (4.2F-b no lo vio). **Alternativa si da problemas:** relanzar sin `f4_sitl_a12_yaw6.parm` (guiñada de la brújula).
+
+**1.er intento del vuelo P (10/12, ~13:00) [SITL], no válido** (`00000046.BIN`):
+- Validó 10/10 en el suelo al instante (correcto: marcador visible desde el suelo).
+- Al dar gas, RC4 se quedó en 1567–1607 µs y el dron **giró ~60°** al despegar (`SIM.Yaw` 3° → 72°). La cámara dejó de ver el marcador y la visión se cortó.
+- Sin visión, el EKF quedó sin posición («EKF variance», «stopped aiding») y en ALT_HOLD el dron derivó; subió a ~3,2 m, tocó el suelo a 2,1 m/s y quedó a ~0,65 m de la pared.
+- **Causa:** el mismo artefacto de la cadena USB de 4.1c-2/3. Por radio, la placa recibe 1499–1500 tras el gesto de armar (4.3 A2 [OBS]).
+- **Cambio [DEC, la autora pide el procedimiento más parecido al vuelo real]:**
+  - zona muerta de la guiñada de `f4_mando_usb.py` de 60 a **150 µs** (solo SITL);
+  - se mantienen los 4 ejes, sin `--solo-gas`;
+  - la guiñada voluntaria sigue funcionando.
+- **Pendiente para la práctica con cuerda (5.7a) [PROP]:** comprobar en el HUD si el rumbo cambia al dar gas con la emisora real. La medida A2 fue tras armar, no durante la subida.
+
+**Vuelo P-1 (10/12, 14:00) [SITL]: choque contra la pared, no válido para la comparación** (`00000048.BIN`, `leyes_P_20261210_135901.csv`, vídeo «Fase 5 - 5.10 - P - 1 Grabación 2026-12-10 140028»).
+
+| t desde GUIDED | Qué pasó (registro) |
+|---|---|
+| 0 s | GUIDED con la lente a 175 cm, pero **a 1,10 m de altura** (marcador a 1,50 m). El EKF situaba el dron **0,3 m más al este** que la visión (EKF E +0,32 m, visión +0,0 m, real +0,03 m) |
+| 0–3,7 s | **Ley P correcta:** 175 → 80 cm a 0,30 m/s (saturado), frenando sin sobrepaso |
+| 0–4 s | Al corregirse el EKF, el control lateral de la Pixhawk llevó el dron **0,5 m al este** (orden lateral de AUD-05 = 0). La altura bajó a 1,05 m |
+| 3,8 s (~80 cm) | El marcador quedó a 25–31° (0,45 m por debajo y 0,4–0,5 m al lado): **D-5 lo rechaza** (`RECHAZO_ANGULO`). En el vídeo, el marcador sale por la esquina superior de la imagen |
+| 4,3 s | EMERGENCIA `PERDIDA_VISION_EN_CONTROL` (0,5 s): orden 0 y sin publicar visión |
+| 4,3–11,4 s | Sin visión, el EKF estima a ciegas y el dron avanza hacia la pared a 0,1–0,2 m/s. **La piloto no salió de GUIDED.** Lente a 0 cm a los 11,4 s |
+| 11,7 s | Failsafe del EKF → LAND, junto a la pared |
+
+**Conclusiones [SITL]:**
+1. **La ley de control no fue la causa:** la aproximación fue limpia. Lo que falló fue **la geometría (altura y lateral) y la reacción**.
+2. **Es el mismo mecanismo que C2 en la Fase 4:**
+   - AUD-05 solo controla la distancia; el lateral depende del EKF;
+   - si el marcador sale de los 25°, EMERGENCIA, y sin visión el único freno es la piloto.
+   - **Se confirma la regla D9:** con EMERGENCIA, SWC al centro en el acto. Habría habido 7 s.
+3. **Entrar en GUIDED a la altura del marcador** (cámara a ~1,4–1,6 m). A 80 cm, D-5 solo admite ~0,37 m de desnivel.
+   - Vale también para el vuelo real: en el procedimiento §9, comprobar la altura antes del SWC abajo.
+4. **Desviación lateral del EKF** respecto a la visión en estacionario: ~0,3 m [SITL]. [HIP] Ruido de la velocidad visual con `VISO_VEL_M_NSE` 0,1 (valor del SITL), ya visto en la investigación tras C2.
+   - **Cambio:** `f5_sitl_como_placa.parm` añade `VISO_DELAY_MS` 120 y `VISO_VEL_M_NSE` 0,2, como en la placa.
+
+**Vuelos P-1b (14:11) y P-2 (14:17) [SITL]: EMERGENCIA a ~82 cm, sin choque** (`leyes_P_20261210_141115.csv`, `…141748.csv`, `00000050.BIN`, vídeo «Fase 5 - 5.10 - P - 2 Grabación 2026-12-10 141902»).
+- **Ley P correcta:** 129 → 81 cm en 2,6 s, frenando sin sobrepaso.
+- **Fallo de visión:** a 85 → 81 cm, 8 fotogramas seguidos `ARUCO_NO_DETECTADO` (0,57 s) → EMERGENCIA. Después vuelve a detectar. En P-2 la piloto tomó el mando a los ~6 s; el dron se quedó a 74–76 cm.
+- **Causa [SITL + SINT]:**
+  - en P-2, el dron volaba a **0,99 m reales** (`SIM.Alt`; HUD/CTUN 0,93 m): 0,5 m por debajo del marcador;
+  - reproducido con el render y `percepcion.py` a h = 0,95–1,05 m: hueco de detección entre ~80 y 86 cm. El marcador queda en el borde superior del campo de visión;
+  - a h ≥ 1,15 m, detección continua de 76 a 95 cm.
+  - Es una limitación geométrica del campo de visión, no del render. Con la cámara real, de la misma calibración, sería igual [HIP: no medido con la cámara real].
+- **Regla para entrar en GUIDED (SITL y vuelo real):** la cámara a la altura del marcador, ±0,2 m.
+  - En el SITL: HUD Alt 1,40–1,50 m (el HUD marca ~0,06 m menos que la altura real).
+  - En la placa real, la referencia será la altura de la cámara medida (§9 de PREPARACION).
+
+**Ayuda para colocarse antes de GUIDED (10/12, SOLO SITL) [DEC pendiente de confirmar por la autora]:**
+- En ALT_HOLD con el mando USB, la altura (1,15–1,52 m) y la distancia (150–252 cm; fuera de rango a > 250 cm) variaban demasiado para entrar en GUIDED en condiciones comparables.
+- **Cambio:** `FLTMODE1` 5 (SWC arriba = LOITER) solo en el SITL.
+  - LOITER usa la **posición de la visión**, no GPS: mantiene la posición y la altura mientras la piloto se coloca.
+  - El despegue sigue en ALT_HOLD con visión. **La fase medida (GUIDED) no cambia.**
+- **En la placa, SWC arriba sigue siendo STABILIZE.**
+- **[DEC 10/12, propuesta de la autora] Ensayo en dos bloques:**
+  1. **Comparación** (8 vuelos: P, PI, PD, PID ×2) con colocación en LOITER (visión), para que la entrada en GUIDED sea igual en todos y la única variable sea la ley.
+  2. **Validación realista** de la ley elegida (2 vuelos) solo con ALT_HOLD y `FLTMODE1` 0, con el mismo procedimiento que en el laboratorio.
+
+**Vuelo P-1d (10/12, 16:52–16:54; `leyes_P_20261210_165226.csv`, `mando_20261210_165208.csv`, vídeo «Fase 5 - 5.10 - P - 1d») [SITL]: NO VÁLIDO.**
+- Despegue y subida en ALT_HOLD (no en LOITER): sin mantenimiento de posición, Z_Est bajó de 204 a 155 cm y la piloto corrigió con alabeo.
+- Entrada en GUIDED directamente desde ALT_HOLD a Alt 1,27 m y Z_Est 155 cm (fuera de la regla); 0,7 s después, SWC a LOITER → EMERGENCIA. CONTROL_ACTIVO 0,7 s (se exigen 30 s).
+- **Cambio de procedimiento:** armar y despegar ya en LOITER (SWC arriba), para no derivar durante la subida.
+
+**Vuelo P-1e (10/12, 17:02–17:04; `mando_20261210_170243.csv`, `leyes_P_20261210_170302.csv`, SITL 00000059.BIN) [SITL]: NO VÁLIDO. Causa encontrada de las alturas «sin sentido».**
+- Despegue en LOITER. A t = 67,8 s del log: altura real (SIM) 1,21 m, barómetro 1,24 m, **altura del EKF 0,77 m** → «EKF variance» → **failsafe del EKF → LAND**. La HUD marcaba 0,79 m con la cámara ya a la altura del marcador.
+- **Causa:** `EK3_SRC1_VELZ 6` y `VELXY 6` hacen que el EKF use la velocidad que AUD-05 obtiene derivando la pose entre fotogramas (`PublicadorVisionMavlink.publicar`, ~20 Hz). La pose de un solo ArUco a ~2,2 m tiene saltos de 0,2–0,6 m entre fotogramas (PY, PZ), de modo que la velocidad tenía en vuelo una desviación típica de 0,9 / 1,9 / 2,0 m/s (N/E/D) y picos de 14 m/s. Con `VISO_VEL_M_NSE 0.2`, el EKF la trataba como precisa. En los vuelos anteriores ya era de 0,3–0,7 m/s (logs 48–50).
+- Explica también: la deriva lateral («se va a la derecha»), el sesgo lateral del EKF de P-1 y la altura de la HUD que no cuadraba en ALT_HOLD.
+- **Cambio en el SITL:** `VISO_VEL_M_NSE 1.0` (el EKF no limita este valor: `writeExtNavVelData` lo usa tal cual).
+- **Placa real [HIP/PROP]:** la cadena es la misma (AUD-05 + `VELZ 6`). Si la pose de la cámara real tiene un ruido parecido, pasará lo mismo. Hay que medir la desviación de `VISV` en los logs del primer vuelo con cuerda (5.7), antes de cualquier GUIDED, y decidir `VISO_VEL_M_NSE` en la placa.
+
+**Vuelos P-1f (10/12, 17:13 y 17:15; `leyes_P_20261210_171326.csv`, `leyes_P_20261210_171529.csv`, 00000061.BIN) [SITL]: NO VÁLIDOS.**
+- **AUD-05 entró en EMERGENCIA en tierra**, antes de despegar, por `PAUSA_CICLO_EXCESIVA`: el bucle se detuvo 1,4 s y 3,1 s.
+  - Ha pasado en **todas** las sesiones desde las 16:33 (0,7–3,1 s, entre 3 y 15 s después de lanzar).
+  - Causa probable [HIP]: mover o pulsar la ventana de AUD-05 para colocarla para la grabación. En Windows, arrastrar una ventana de OpenCV bloquea el bucle.
+  - En LOITER la EMERGENCIA no se libera. En ALT_HOLD sí: en el vuelo de las 16:52 volvió a VALIDACION al pasar a ALT_HOLD.
+  - Por eso el «GUIDED» de las 17:15 fue sin órdenes de AUD-05: era el dron manteniendo la posición solo.
+- **Aun así, mala estimación con `VISO_VEL_M_NSE 1.0`:** velocidad de la visión con desviación de 2,8 m/s (E, D) y 238 saltos de pose > 0,2 m. En GUIDED sin órdenes, la altura real osciló entre 0,85 y 1,90 m (EKF hasta 0,6 m por debajo) y la posición lateral ±0,9 m, con cambios de carril del EKF.
+  - **Cambio:** `VISO_VEL_M_NSE 5.0`, el máximo del parámetro.
+- **Reglas nuevas:**
+  1. No tocar la ventana de AUD-05 después de lanzarlo (colocarla antes no es posible: se crea al arrancar; dejarla donde salga).
+  2. Si en tierra aparece EMERGENCIA: SWC al centro (ALT_HOLD) hasta que vuelva a VALIDANDO 10/10, y luego SWC arriba.
+  3. No despegar si AUD-05 no está en VALIDANDO 10/10.
+
+**Bloque 1, vuelo 1/8 — P (10/12, 17:22; vídeo «Fase 5 - 5.10 - P - 1f - Grabación 2026-12-10 172603», `leyes_P_20261210_172239.csv`, 00000062.BIN) [SITL]: VÁLIDO.**
+- Con `VISO_VEL_M_NSE 5.0`, durante los 31 s de GUIDED la altura del EKF coincide con la real con una diferencia ≤ 0,04 m. La altura real fue de 1,27–1,36 m y la deriva lateral, ≤ 5 cm.
+- Entrada: Z_Est 205 cm, altura real 1,36 m. Sin EMERGENCIA ni huecos.
+- Resultado (`f5_leyes_control.py analizar`):
+  - tiempo hasta 80 ± 5 cm: 4,9 s;
+  - z mínima: 76,4 cm (sobrepaso 3,6 cm);
+  - media: 79,7 cm, desviación 1,58 cm, rango 4,5 cm;
+  - actividad de la orden: 0,0011 m/s; saturación: 10,2 %.
+- Con el dron ya en ALT_HOLD para aterrizar apareció «EKF variance» (t = 195,9 s): queda fuera del tramo medido.
+
+#### 5.10 — Resultados del bloque 1 (comparación de leyes, 10/12) [SITL]
+
+**Condiciones comunes:**
+- Mismo SITL: `f4_sitl_vision` + `a12_yaw6` + `f5_sitl_como_placa` con `VISO_VEL_M_NSE 5.0`; pared a 2,1 m.
+- Colocación en LOITER (visión) y entrada en GUIDED desde unos 205 cm; objetivo 80 cm; saturación 0,30 m/s.
+- Ganancias de la tabla [CALC] anterior.
+- Análisis: `f5_leyes_control.py analizar` (régimen = desde t > 10 s en CONTROL_ACTIVO) y el .BIN de cada vuelo (altura y posición reales del simulador frente al EKF).
+
+| # | Ley | Vídeo | CSV | BIN | GUIDED (s) | h real entrada (m) | \|EKF−real\| máx. en h (m) |
+|---|---|---|---|---|---|---|---|
+| 1 | P | P - 1f (172603) | leyes_P_…172239 | 62 | 30,9 | 1,37 | 0,11 |
+| 2 | PI | PI - 1 (Video Project 37) | leyes_PI_…173005 | 63 | 39,3 | 1,24 | 0,05 |
+| 3 | PD | PD - 1 (175333) | leyes_PD_…175119 | 65 | 38,2 | 1,32 | 0,17 |
+| 4 | PID | PID - 1 (182102) | leyes_PID_…175527 | 66 | 41,4 | 1,07 | 0,06 |
+| 5 | PID | PID - 2 (182424) | leyes_PID_…182223 | 67 | 38,7 | 1,07 | 0,04 |
+| 6 | PD | PD - 2 (183112) | leyes_PD_…182913 | 69 | 38,7 | 1,39 | 0,11 |
+| 7 | PI | PI - 2 (183417) | leyes_PI_…183238 | 70 | 44,1 | 1,35 | 0,09 |
+| 8 | P | P - 2 (183804) | leyes_P_…183556 | 71 | 34,5 | 1,42 | 0,12 |
+
+- Los 8: sin EMERGENCIA, sin huecos de detección en CONTROL_ACTIVO, inclinación ≤ 3,7° y deriva lateral ≤ 0,22 m.
+- **Intentos descartados (no se ocultan):**
+  - PD 17:36 (sin marcador), PD 17:37 (GUIDED 0,7 s, cambio de modo involuntario) y PD 17:40 (sin vuelo): fallos de procedimiento.
+  - **PD 18:26 (BIN 68):** entró en GUIDED a 1,02 m reales. A 76–77 cm, en régimen, el marcador dejó de detectarse (`ARUCO_NO_DETECTADO`), con EMERGENCIA por pérdida a los 0,52 s y failsafe del EKF → LAND.
+  - Es el hueco de detección por campo de visión vertical ya identificado a h ≈ 1,0 m (§ P-1b/P-2), no un efecto de la ley: la orden en ese momento era de −0,03 a −0,05 m/s.
+
+**Resultados:**
+
+| Ley | Vuelo | t a 80 ± 5 cm (s) | z mín. real (cm) | Media régimen (cm) | Desv. régimen (cm) | Rango (cm) | Desv. orden régimen (m/s) | Actividad de la orden (m/s) | \|I\| máx. (m/s) | \|D\| máx. (m/s) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| P | 1 / 2 | 4,9 / 4,8 | 76,4 / 76,4 | 79,7 / 79,7 | 1,58 / 1,56 | 4,5 / 4,5 | 0,014 / 0,015 | 0,0011 / 0,0018 | — | — |
+| PI | 1 / 2 | 4,8 / 4,9 | 76,4 / 76,4 | 79,7 / 79,7 | 1,52 / 1,79 | 4,5 / 5,6 | 0,014 / 0,016 | 0,0011 / 0,0020 | 0,0023 / 0,0029 | — |
+| PD | 1 / 2 | 4,9 / 4,7 | 76,4 / 76,4 | 79,8 / 80,0 | 1,56 / 1,80 | 5,6 / 5,6 | 0,022 / 0,027 | 0,0021 / 0,0036 | — | 0,079 / 0,082 |
+| PID | 1 / 2 | 4,9 / 4,8 | 76,4 / 76,4 | 79,7 / 79,6 | 1,44 / 1,94 | 4,5 / 5,6 | 0,027 / 0,036 | 0,0028 / 0,0052 | 0,0035 / 0,0045 | 0,118 / 0,130 |
+
+**Limitación de medida:** la distancia real sale de `SIM_STATE` (lat/lon en 1e-7°), con una **resolución de 1,11 cm**. Por eso la z mínima es 76,4 cm en todos los vuelos, y las diferencias de menos de ~1 cm no se pueden distinguir.
+
+**Conclusiones [SITL]:**
+1. **Transitorio igual en las cuatro leyes:** 4,7–4,9 s hasta 80 ± 5 cm y el mismo sobrepaso (~3,6 cm).
+   - Durante la aproximación todas van saturadas a 0,30 m/s: con P, por encima de unos 37 cm de error.
+   - El frenado lo fija la dinámica de la Pixhawk (lazos internos de velocidad), no la ley exterior [HIP].
+   - El modelo [CALC] acertó con la P (z mín. 76,6 predicha frente a 76,4 medida). En cambio, el modelo predecía para PD/PID unos 2 cm menos de sobrepaso, y **no se ha observado**.
+2. **Error estacionario nulo con P.** Media de 79,6–80,0 cm en todas las leyes, P incluida, porque la planta (orden de velocidad → posición) ya integra.
+   - El término I de PI/PID llegó como mucho a 0,0045 m/s (1,5 % de la saturación): **no aporta nada**.
+3. **Precisión en régimen equivalente:** desviación de 1,44–1,94 cm.
+   - La diferencia entre dos vuelos de la misma ley (hasta 0,5 cm) es mayor que la diferencia entre leyes. No hay ninguna ley mejor que otra en precisión.
+4. **El término D empeora la orden:** con PD y PID, la orden en régimen varía 1,6–2,5 veces más (0,022–0,036 m/s frente a 0,014–0,016) y la actividad es 2–3 veces mayor. Amplifica el ruido de la visión sin mejorar la posición.
+5. **Elección: P** (la de AUD-05). Da las mismas prestaciones que PI, PD y PID con la ley más simple, la orden más suave, sin integrador que pueda acumular (windup) y sin derivar ruido.
+- **Alcance:** resultados del SITL, con la visión renderizada y el modelo dinámico de ArduPilot. No son resultados del dron real.
+  - La entrada en GUIDED tuvo alturas distintas (1,07–1,42 m reales; los PID, a 1,07 m), y es una variable no controlada del todo.
+  - El «EKF variance» que aparece en todos los vuelos durante el aterrizaje (después del tramo medido) queda pendiente de explicar [HIP: cerca de la pared o del suelo].
+
+#### 5.10 — Resultados del bloque B (viento, 10/12) [SITL]
+
+**Condiciones:** las del bloque 1, más `f5_sitl_viento.parm`: viento constante de 1 m/s del sur, que empuja hacia la pared, sin turbulencia. Comprobado en el archivo de parámetros combinado del SITL.
+
+| # | Ley | Vídeo | CSV | BIN | GUIDED (s) | h real entrada (m) | Pitch medio en régimen |
+|---|---|---|---|---|---|---|---|
+| 1 | P | Viento - P - 1 (185526) | leyes_P_…185229 | 72 | 36,4 | 1,33 | +0,25° |
+| 2 | PI | Viento - PI - 1 (185850) | leyes_PI_…185701 | 73 | 35,1 | 1,25 | +0,27° |
+| 3 | P | Viento - P - 2 (190351) | leyes_P_…190211 | 74 | 45,9 | 1,37 | +0,35° |
+| 4 | PI | Viento - PI - 2 (190749) | leyes_PI_…190545 | 75 | 35,9 | 1,29 | +0,26° |
+
+- Sin viento (BIN 62, 63 y 71), el pitch medio era de +0,04/+0,05°. **El viento actuó**, y la Pixhawk lo compensó inclinándose unos 0,2–0,3° más.
+- Los 4: sin EMERGENCIA ni huecos; |EKF−real| en altura ≤ 0,15 m; deriva lateral ≤ 0,17 m.
+- Descartado: P 19:00 (`leyes_P_…190042`), que no llegó a entrar en GUIDED.
+
+| Ley | Vuelo | t a 80 ± 5 cm (s) | z mín. (cm) | Media régimen (cm) | Desv. (cm) | Orden media régimen (m/s) | Desv. orden (m/s) | \|I\| máx. (m/s) |
+|---|---|---|---|---|---|---|---|---|
+| P | 1 / 2 | 4,8 / 4,8 | 76,4 / 76,4 | 79,9 / 79,7 | 1,77 / 1,84 | +0,0005 / +0,0005 | 0,016 / 0,016 | — |
+| PI | 1 / 2 | 4,9 / 4,8 | 76,4 / 76,4 | 79,6 / 79,6 | 1,80 / 2,05 | −0,0004 / −0,0007 | 0,016 / 0,018 | 0,0026 / 0,0025 |
+
+**Lectura:**
+- **Con P, el viento no produce error estacionario:** media de 79,7–79,9 cm, igual que sin viento. La orden media de AUD-05 en régimen es ≈ 0.
+- La perturbación la absorben los **lazos internos de la Pixhawk** (velocidad y posición de GUIDED, que tienen su propio integrador), no el lazo exterior.
+  - Esto se deduce de que el pitch cambia mientras la orden exterior sigue en ≈ 0 [SITL + COD: `AC_PosControl`, PID de velocidad horizontal `PSC_VELXY_*` con término I].
+  - El integrador del PI exterior no tiene nada que corregir: |I| ≤ 0,0026 m/s, igual que sin viento.
+- La dispersión sube un poco con viento (1,77–2,05 cm frente a 1,44–1,94), igual en P y PI.
+- **Límite del ensayo:** 1 m/s es una perturbación pequeña (0,2–0,3° de inclinación). En interior es la referencia razonable para corrientes de aire o el efecto de la pared, pero no se ha probado con viento fuerte.
+
+#### 5.10 — Conclusiones de los 12 vuelos (bloque 1 + bloque B) [SITL]
+
+1. **Las cuatro leyes dan el mismo transitorio.** El error inicial (~125 cm) satura la orden (0,30 m/s) en todas. El frenado y el sobrepaso de ~3,6 cm los fija la respuesta de los lazos internos, no la ley exterior. [12/12 vuelos]
+2. **La P basta para error estacionario nulo, con y sin perturbación constante.** Hay dos razones:
+   - la planta que ve AUD-05 (orden de velocidad → distancia) es integradora;
+   - las perturbaciones constantes ya las compensan los lazos internos de la Pixhawk.
+   - La acción integral es redundante: |I| < 1,5 % de la saturación en los 6 vuelos con I.
+3. **La acción derivativa es perjudicial.** No reduce el sobrepaso (lo predecía el modelo [CALC] y no se ha observado) y aumenta 1,6–2,5 veces la variación de la orden, porque deriva el ruido de la visión.
+4. **No hay diferencias de precisión entre leyes que superen la variación entre vuelos** (σ 1,4–2,1 cm). La resolución de la verdad del SITL es de 1,1 cm.
+5. **Se elige la ley P de AUD-05** (Kp = 0,008 (m/s)/cm). Es la más simple, la más suave y sin riesgos de integrador (windup) ni de derivador (ruido). Las otras tres no aportan mejora medible.
+
+**Validez y límites (para la memoria):**
+- **Es un resultado de simulación** (dinámica de ArduPilot SITL y cámara renderizada desde la pose verdadera). No es del F450 real.
+- **Diferencias conocidas con el dron real:**
+  - no hay ruido, desenfoque ni latencia variable de la cámara analógica (solo `VISO_DELAY_MS 120`);
+  - no hay vibraciones;
+  - el modelo dinámico es el cuadricóptero genérico del SITL, no el F450;
+  - el mando es USB, no radio.
+- **Se ha usado una ayuda que el vuelo real no tendrá:** LOITER para colocarse, de modo que la entrada en GUIDED fuera comparable. La fase medida (GUIDED) es igual.
+- **El EKF del SITL necesitó `VISO_VEL_M_NSE 5.0`** (en la placa está a 0,2). Con 0,2 la altura del EKF se separaba hasta 0,5 m de la real.
+  - Afecta a la placa [PROP]: decidir antes del vuelo 5.8.
+- **Variable no controlada:** la altura de entrada (1,07–1,42 m reales).
+- **Pendiente:** con el retardo real medido en el laboratorio, comprobar que el modelo (d + τ ≈ 0,65 s) sigue siendo válido. Si el F450 tuviera más retardo, la ventaja de no usar D ni I se mantiene [HIP], pero hay que volver a comprobar la estabilidad de la P.
+
+**Bloque 2 (siguiente): validación realista de la P.**
+- Sin la ayuda de LOITER, con el procedimiento del laboratorio: despegue y colocación en ALT_HOLD, GUIDED 30 s.
+- `herramientas/f5_sitl_alt_hold.parm` (`FLTMODE1 0`: SWC arriba = STABILIZE, como en la placa).
+- 2 vuelos.
+
+#### 5.10 — Resultados del bloque 2 (validación realista de la P, 10/12) [SITL]
+
+**Condiciones:** las del bloque 1, sin viento y con `f5_sitl_alt_hold.parm` (`FLTMODE1 0`, comprobado en el archivo de parámetros combinado). Sin LOITER: despegue, colocación y entrada en GUIDED desde ALT_HOLD, como en el laboratorio.
+
+| # | Vídeo | CSV | BIN | GUIDED (s) | Entrada: Z_Est / h real | \|EKF−real\| h máx. | Resultado |
+|---|---|---|---|---|---|---|---|
+| 1 | Realista - P - 1 (194442) | leyes_P_…194239 | 76 | 36,0 | 134 cm / 1,20 m | 0,05 m | Válido |
+| — | (sin vídeo propio) | leyes_P_…194617 | 77 | 3,2 | 85 cm / 1,68 m, lateral −0,7 a −1,2 m | 0,06 m | **Fallido:** marcador perdido al entrar; failsafe del EKF → LAND |
+| 2 | Realista - P - 2 (195005) | leyes_P_…194756 | 78 | 37,2 | 125 cm / 1,53 m | 0,06 m | Válido |
+
+| Vuelo | t a 80 ± 5 cm (s) | z mín. (cm) | Media régimen (cm) | Desv. (cm) | Rango (cm) | Actividad de la orden (m/s) | Saturación |
+|---|---|---|---|---|---|---|---|
+| Realista 1 | 2,3 | 76,4 | 79,8 | 1,71 | 5,6 | 0,0017 | 3,0 % |
+| Realista 2 | 2,0 | 76,4 | 79,7 | 1,74 | 5,6 | 0,0020 | 2,5 % |
+
+**Lectura:**
+- **En régimen, el mismo comportamiento que en el bloque 1:** media de 79,7–79,8 cm frente a 79,6–80,0 cm, y desviación de 1,7 cm frente a 1,4–1,9 cm. La ayuda de LOITER no condicionó el resultado de la comparación.
+- **El transitorio no es comparable con el bloque 1:** en ALT_HOLD la piloto entró más cerca (125–134 cm, frente a ~205). Aun así, el sobrepaso fue el mismo (3,6 cm, a la resolución de 1,1 cm).
+- **El intento fallido es el dato más útil para el laboratorio.** En ALT_HOLD, la colocación manual es la parte crítica: 1 de 3 entradas falló por la altura (1,68 m) y por el desplazamiento lateral (~1 m), que sacaron el marcador del campo de visión.
+  - Ni AUD-05 ni la ley tuvieron que ver: la orden no llegó a aplicarse.
+  - Reglas trasladadas a PREPARACION §9.
+
+#### 5.10 — Cierre [SITL]
+- **14 vuelos válidos:** 8 de comparación (P-1f incluido), 4 con viento y 2 realistas. Los intentos descartados están registrados con su causa.
+- **Decisión [DEC propuesta, a confirmar por la autora]: se mantiene la ley P de AUD-05 (Kp = 0,008), sin cambios en AUD-05.**
+- **Pendiente antes de 5.8:**
+  1. Decidir `VISO_VEL_M_NSE` en la placa a partir del `.BIN` de 5.7.
+  2. Comprobar el retardo del F450 real frente al modelo (d + τ ≈ 0,65 s).
+
+### 5.11 — Retardo y ruido de la visión en la placa real (sesión 5 en casa, sin hélices) [PROP, preparada el 10/12]
+
+**Motivo:**
+- El modelo de 5.10 (d + τ ≈ 0,65 s) se identificó en el SITL. En el dron real, la cadena de visión (cámara analógica → Skydroid → capturadora → AUD-05 → WiFi → placa) no se ha medido.
+- `VISO_DELAY_MS 120` es una estimación de la Fase 4.
+- `VISO_VEL_M_NSE` (0,2 en la placa, 5,0 en el SITL) depende del ruido real de la velocidad que deriva AUD-05.
+- Las dos cosas se pueden medir en casa sin volar. La respuesta dinámica del F450 a la orden de velocidad, no: solo se ve en 5.8.
+
+**Método:**
+- Con `LOG_DISARMED 1`, la placa graba el `.BIN` sin armar. AUD-05 publica la pose mientras el dron, sobre una mesa, se gira a mano delante del marcador.
+- `herramientas/f5_retardo_vision.py` compara el ángulo de la visión (`VISP`, con la hora de llegada a la placa) con el ángulo integrado del giróscopo (`IMU`, sin retardo apreciable). El desfase de máxima correlación es el **retardo total de la visión**.
+- Calcula también la desviación de `VISV` en reposo y su parte rápida (ruido).
+- Autoprueba con datos sintéticos (`--prueba`): retardos de 80, 150 y 300 ms recuperados exactamente, con correlación 0,999 (IMU a 25 Hz, visión a 15 Hz con fluctuación de ±10 ms).
+- Corregido un sesgo de +20 ms de la primera versión: la integración del giróscopo por la derecha adelanta medio periodo; ahora se hace por trapecios.
+
+**Límite:** sin motores no hay vibraciones, así que el ruido medido es el **mínimo** esperable en vuelo. Se confirma con el `.BIN` de 5.7.

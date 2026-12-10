@@ -271,6 +271,7 @@ Primeros vuelos de práctica en ALT_HOLD, **sin marcador ni AUD-05**, en el cent
   - visión continua con las hélices girando (vibraciones);
   - en el registro de la placa, sin avisos de EKF.
 - **Después:** descargar el `.BIN` con Mission Planner por USB (DataFlash Logs) y guardarlo en `resultados\fase5\`.
+  - **Antes de 5.8, analizarlo:** ruido de la velocidad de la visión (`VISV`) y diferencia entre la altura del EKF y la del barómetro. Con eso se decide `VISO_VEL_M_NSE` en la placa (0,2 actual frente a 5,0 del SITL; AUDITORIA_05 §5.10).
 
 ## 9. Primer vuelo con AUD-05 en GUIDED (5.8)
 - **Placa:**
@@ -280,6 +281,12 @@ Primeros vuelos de práctica en ALT_HOLD, **sin marcador ni AUD-05**, en el cent
 - **Roles (D9):**
   - **Piloto:** emisora, con la mano en el SWC durante todo el GUIDED.
   - **Tutor:** pantalla de AUD-05; avisa de viva voz de «EMERGENCIA», de pérdida del marcador o de que se cruza la línea de aborto.
+- **Reglas de entrada en GUIDED, aprendidas en el SITL (AUDITORIA_05 §5.10) [SITL]:**
+  - **Cámara a la altura del marcador ± 0,2 m.** A h ≈ 1,0 m el marcador sale del campo de visión vertical hacia los 76–86 cm (EMERGENCIA en PD 18:26). A 1,68 m y desplazado ~1 m en lateral se perdió nada más entrar (Realista 19:46).
+  - **Marcador centrado en la imagen** (en lateral) antes de bajar el SWC.
+  - **No tocar ni mover la ventana de AUD-05** después de arrancarlo: arrastrarla congela el bucle y produce EMERGENCIA por `PAUSA_CICLO_EXCESIVA`.
+  - **EMERGENCIA en tierra:** SWC al centro (ALT_HOLD) hasta que vuelva a VALIDANDO 10/10. No despegar sin VALIDANDO 10/10.
+  - **EMERGENCIA en GUIDED: SWC al centro**, nunca arriba (D9). Si no hay visión, el EKF de la placa pasa a LAND por sí solo (failsafe del EKF, observado en el SITL).
 
 | T | Acción | Criterio |
 |---|---|---|

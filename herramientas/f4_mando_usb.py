@@ -34,9 +34,13 @@ from pymavlink import mavutil
 PUERTO = 5765
 EJES = ("X", "Y", "Z", "R", "U", "V")
 HZ = 25.0
-# Zona muerta de la guiñada (µs alrededor de 1500): el gas y la guiñada van en el mismo stick y,
-# en el intento 2 el rumbo cambió ~30° (causa por confirmar con el registro). No impide armar/desarmar.
-ZONA_MUERTA_GUINADA = 60
+# Zona muerta de la guiñada (µs alrededor de 1500): el gas y la guiñada van en el mismo stick.
+# 60 → 150 (Fase 5, 10/12/2026): por USB, RC4 se queda en 1562–1624 tras armar y al dar gas
+# (4.1c-2/3 y 00000046.BIN: 1567–1607 y giro de ~60° al despegar), mientras que por radio la
+# placa recibe 1499–1500 tras el mismo gesto (AUDITORIA_04, 4.3 A2 [OBS]). Es un artefacto de la
+# cadena USB que contaminaría la comparación de leyes. Una guiñada voluntaria (> ±150 µs) sigue
+# pasando, y armar (2000) y desarmar (1000) no cambian.
+ZONA_MUERTA_GUINADA = 150
 
 
 class JOYINFOEX(ctypes.Structure):
@@ -219,7 +223,10 @@ def main():
             if t - ultimo > 0.2:
                 ultimo = t
                 # Lo importante primero: si la ventana es estrecha se corta por el final.
-                linea = f"Alt {alt:4.2f} m | {fuente} | {modo} | {'SOLO GAS' if a.solo_gas else '4 EJES'} | Rumbo {rumbo:3.0f} | RC " + " ".join(map(str, canales))
+                # Gas: en ALT_HOLD/LOITER, 1400-1600 (THR_DZ 100) mantiene la altura.
+                gas = canales[2]
+                gas_txt = "MANTIENE" if 1400 <= gas <= 1600 else ("SUBE" if gas > 1600 else "BAJA")
+                linea = f"Alt {alt:4.2f} m | Gas {gas} {gas_txt} | {fuente} | {modo} | {'SOLO GAS' if a.solo_gas else '4 EJES'} | Rumbo {rumbo:3.0f} | RC " + " ".join(map(str, canales))
                 ancho = shutil.get_terminal_size().columns - 1   # más ancha que la ventana no se sobrescribe
                 print("\r" + linea[:ancho].ljust(ancho), end="", flush=True)
             time.sleep(max(0.0, 1 / HZ - (time.time() - t)))
