@@ -50,6 +50,7 @@ No se pasa a un paso sin haber cumplido el criterio del anterior.
 | `ANGLE_MAX` / `PILOT_SPEED_UP` | 2000 / 50 | D12, D13 |
 | `MOT_THST_HOVER` | 0,4066214. Si cambia solo tras pruebas sin hélices, restaurarlo | Sesión 3 |
 | `ARMING_CHECK` | 786430 en 5.5 y 5.7a; **1 desde 5.7** | D2 |
+| `LOG_DISARMED` | 0. **Solo 1 durante 5.5** (medida de la visión, §5.11) | §4 |
 | `FLTMODE6` | 2 (ALT_HOLD) en 5.7a y 5.7; **4 (GUIDED) solo en 5.8** | D10 |
 
 **Interruptores de la emisora en la placa real:**
@@ -97,7 +98,9 @@ No es igual que en el SITL, donde arriba era LOITER y el SWD cambiaba a GPS.
    En la terminal, los decimales van con **punto**.
 
 ## 4. Comprobaciones en la sala, sin hélices (5.5)
-**Duración:** ~45 min. **Grabar la pantalla** desde T+0. Hélices **quitadas**.
+**Duración:** ~50 min. **Grabar la pantalla** desde T+0. Hélices **quitadas**.
+
+Incluye la medida del retardo y del ruido de la visión en la placa (AUDITORIA_05 §5.11) [DEC 10/12]: se hace aquí en lugar de en casa.
 
 | T | Acción | Criterio |
 |---|---|---|
@@ -105,6 +108,7 @@ No es igual que en el SITL, donde arriba era LOITER y el SWD cambiaba a GPS.
 | −15 min | Placa por **USB** (batería desconectada) para calentarla | — |
 | 0:00 | Empezar a grabar. Emisora encendida (SWC arriba, SWD arriba, gas abajo). Dron en la marca, mirando al marcador. Receptor Skydroid enchufado | — |
 | 0:30 | **Conectar la batería.** Mission Planner por la WiFi (UDP 14550), **no por COM3** | HUD con datos |
+| 0:45 | Full Parameter List: **`LOG_DISARMED` = 1** → Write Params → Refresh Params. Así la placa graba el `.BIN` sin armar (§5.11) | Se queda en 1 |
 | 1:00 | En otra terminal, la herramienta de banco por **COM3** (comando abajo) | «validas seguidas» sube sin parar; Z ≈ distancia pared–lente medida (±3 cm) |
 | 2:00 | Esperar «EKF3 IMU0 is using external nav data» | EKF con posición |
 | 3:00 | Mirar la altura del HUD durante **1 min** | Estable (±0,2 m). Si deriva, esperar más con la placa encendida |
@@ -113,8 +117,14 @@ No es igual que en el SITL, donde arriba era LOITER y el SWD cambiaba a GPS.
 | 5:30 | **Tiempo de reacción (D9):** el tutor dice «¡ya!» sin avisar 3 veces; la piloto pasa el SWC de abajo al centro | Medir en el vídeo (voz → modo en el HUD). Anotar los 3 tiempos |
 | 7:00 | SWD abajo → intentar armar | Rechazado («Motor Emergency Stopped»). SWD arriba |
 | 8:00 | **Desconectar Mission Planner y cerrarlo del todo**, también en el Administrador de tareas | — |
-| 9:00 | **Ensayo con AUD-05** (§5), igual que la sesión 4B: posado, VALIDANDO 10/10 → armar en ALT_HOLD → SWC abajo (GUIDED) 5 s → SWC al centro → desarmar → **q** | En GUIDED armado, `Disp: ESTADO_SISTEMA_STANDBY` y **sin orden** |
-| 12:00 | Desconectar la batería. Medir con el multímetro en el XT60 | Anotar la tensión |
+| 9:00 | **Arrancar AUD-05** (§5). Dron posado en la marca | VALIDANDO 10/10 y `VisTx: POSE_Y_VELOCIDAD_PUBLICADAS` ≥ 20 s |
+| 9:30 | **Retardo y ruido (§5.11), dron desarmado en el suelo:** **quieto 30 s**, sin tocar nada | Z estable |
+| 10:00 | **Guiñada a mano, 30 s:** girar el dron sobre la marca a izquierda y derecha, **±15°**, una ida y vuelta por segundo. El marcador no debe salir de la imagen | Sin BUSQUEDA |
+| 10:30 | Quieto 10 s. Después, **cabeceo a mano, 30 s:** levantar un poco la cola y luego el morro, **±10°**, al mismo ritmo | — |
+| 11:10 | **Quieto 30 s**. Dejar el dron otra vez en la marca, como estaba | — |
+| 11:40 | **Ensayo con AUD-05**, igual que la sesión 4B: armar en ALT_HOLD → SWC abajo (GUIDED) 5 s → SWC al centro → desarmar → **q** | En GUIDED armado, `Disp: ESTADO_SISTEMA_STANDBY` y **sin orden** |
+| 13:30 | Desconectar la batería. Medir con el multímetro en el XT60 | Anotar la tensión |
+| 14:00 | Placa por **USB** y Mission Planner por **COM3**: DataFlash Logs → Download del último log, a `resultados\fase5\`. Después **`LOG_DISARMED` = 0** → Write → Refresh y guardar el `.param`. Cerrar Mission Planner | `LOG_DISARMED` en 0 |
 
 **Comando de la herramienta de banco** (cambiar X por el origen medido):
 ```
@@ -128,8 +138,11 @@ La herramienta se cierra sola al armar (es su protección): no se arma mientras 
 
 **Brújula:** no se verifica. Con `COMPASS_USE` 0 y la guiñada de la visión (A-12), no influye.
 
+**Análisis antes de 5.7:** `python herramientas/f5_retardo_vision.py <log>.BIN` (con `--eje cabeceo` para el tramo de cabeceo). Da el retardo real de la visión (frente a `VISO_DELAY_MS 120` y al modelo de 5.10) y el ruido de la velocidad en reposo (para `VISO_VEL_M_NSE`).
+
 **Terminado si:**
 - detección continua desde el suelo con Z ±3 cm;
+- `.BIN` descargado y `LOG_DISARMED` otra vez en 0;
 - enlace WiFi estable desde la posición del portátil;
 - ensayo de AUD-05 sin órdenes en el suelo;
 - tiempos de reacción anotados.

@@ -713,3 +713,5 @@ Evidencias:
 - Corregido un sesgo de +20 ms de la primera versión: la integración del giróscopo por la derecha adelanta medio periodo; ahora se hace por trapecios.
 
 **Límite:** sin motores no hay vibraciones, así que el ruido medido es el **mínimo** esperable en vuelo. Se confirma con el `.BIN` de 5.7.
+
+**[DEC 10/12, la autora]:** la medida no se hace en casa, sino en el laboratorio, dentro de 5.5 (PREPARACION §4): marcador ya montado, condiciones reales y unos 5 min más. El análisis se hace antes de 5.7.
