@@ -12,6 +12,11 @@
 - Pendiente: los vuelos en el laboratorio (5.5–5.8).
 - Empieza en paralelo la **redacción de la memoria** (§10). Las secciones 2–9 siguen describiendo el estado a 06/12; ante cualquier duda, mandan las auditorías.
 
+**Actualización del 10/12/2026 (tarde), rama `seleccion_controlador` (commits `ad4b6f0` y `70ef613`, en GitHub, sin fusionar en `main`):**
+- **Comparación de leyes P/PI/PD/PID en el SITL hecha** (AUDITORIA_05 §5.10): 14 vuelos válidos (8 de comparación, 4 con viento y 2 realistas en ALT_HOLD). Se mantiene la **P de AUD-05** (Kp 0,008); AUD-05 no se ha tocado.
+- Hallazgo: la velocidad que AUD-05 deriva de la pose es muy ruidosa. En el SITL hizo falta `VISO_VEL_M_NSE 5.0` (en la placa sigue 0,2): se decide tras medir en el laboratorio.
+- La medida del retardo y del ruido de la visión en la placa (§5.11) se hará dentro de 5.5 (PREPARACION §4).
+
 **Uso:** contexto inicial para el Chat 3. **No sustituye la verificación.** Antes de actuar, contrasta cada dato con los archivos del repositorio; si algo no coincide, mandan los archivos y hay que avisar.
 
 **Etiquetas de procedencia:**
@@ -402,6 +407,7 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 | Vídeos de la 1.ª versión | Misma carpeta: `Controlador P .mp4`, `Grabación CON FALLO 2026-10-04…`, `Grabación SIN FALLO 2026-10-05…` | Verlos con la autora antes de citarlos |
 | MEJORANDO TFG (~408 págs.) | Fuera del repositorio; resumen en `antecedentes/` y en el documento maestro §7 ter | Pedir a la autora la parte concreta que haga falta |
 | Etapa actual | `AUDITORIA_00`–`05`, código, pruebas, `resultados/` (privado), vídeos en `PRUEBAS CON CLAUDE!` | Fuente principal de resultados |
+| Comparación de leyes en el SITL (10/12) | `AUDITORIA_05` §5.10 (tablas vídeo → CSV → `.BIN`, resultados, conclusiones y límites); `herramientas/f5_leyes_control.py` (leyes, modelo, ajuste y análisis); CSV `resultados/fase5/leyes_*.csv`; vídeos «Fase 5 - 5.10 - …» | Sección 7.3. Todo [SITL] o [CALC]: no atribuir al dron real |
 
 **Cautela clave de los ensayos P/PI/PID de la 1.ª versión** (comparación de Gemini, entregable 5, por verificar contra los `.bin` antes de redactar):
 - En los 5 ensayos la Pixhawk estuvo **siempre en STABILIZE**. El cambio de modo apuntaba a LOITER (`FLTMODE6` = 5) y se rechazó por falta de GPS. Por tanto, **la placa ignoró las órdenes de Python**: los ensayos **no comparan el comportamiento de P, PI y PID en lazo cerrado**.
@@ -414,8 +420,14 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 - Los comentarios 1 y 2 del Word de la autora tratan esto:
   - `FLTMODE6` ya está corregido: 4 = GUIDED, [OBS] en la Fase 5;
   - repetir el PID ya no tiene sentido sin cerrar el lazo.
+- **Respuesta a esta crítica (10/12):** la comparación en lazo cerrado se ha hecho en el SITL con la arquitectura definitiva (AUDITORIA_05 §5.10). Las cuatro leyes se ajustaron con un criterio común sobre un modelo identificado del SITL y se volaron dos veces cada una, más el bloque con viento y el realista.
+  - Transitorio igual en todas (saturación a 0,30 m/s).
+  - Error estacionario nulo con la P, también con viento: la planta es integradora y los lazos internos compensan las perturbaciones; la I no aporta nada.
+  - La D aumenta 1,6–2,5 veces la variación de la orden sin mejorar la posición.
+  - Límites: es simulación (cámara renderizada, modelo genérico, LOITER para colocarse en el bloque 1, resolución de 1,1 cm, viento de solo 1 m/s).
 
-### 10.4 Índice propuesto (v2, 10/12; pendiente de aprobación)
+### 10.4 Índice (v2, 10/12, actualizado tras 5.10) — base de trabajo [DEC 10/12]
+No se vuelve a presentar entero. Se ajusta solo cuando, al trabajar una sección, haga falta: se propone el cambio y la autora lo aprueba.
 **Leyenda:**
 - ✅ demostrado (entre corchetes, de dónde sale el dato);
 - 🟨 PENDIENTE (resaltar en el Word);
@@ -445,7 +457,7 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 
 **3. Planteamiento del sistema: qué tenemos y qué vamos a hacer** ➕
 - 3.1 Escenario y tarea; papel de la piloto y del PC.
-- 3.2 Flujo de la información, con esquema y retardos medidos ✅.
+- 3.2 Flujo de la información, con esquema y retardos medidos ✅ (Fase 4). 🟨 Retardo total de la visión en la placa: se mide en 5.5 (§5.11).
 - 3.3 Control en cascada de la Pixhawk: lazo interno (velocidad angular → ángulo) y externos (velocidad → posición, altura), con los parámetros reales ✅ [`.param`].
 - 3.4 Dónde entra el PC: lazo externo P de distancia y pose visual al EKF.
 - 3.5 Qué controla cada eje.
@@ -478,17 +490,21 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 **7. Validación experimental y resultados**
 - 7.1 Metodología y niveles de evidencia.
 - 7.2 Ensayos de la 1.ª versión y diagnóstico ✏: banco y vuelo; qué demostraron y qué no; tabla «problema → causa → cambio → dónde se verifica».
-- 7.3 Comparación de leyes de control P/PI/PID ✏:
-  - modelo simplificado (`Comparativa_LazoCerrado_P_PI_PID.py`, por verificar);
-  - ensayos de banco (lazo no cerrado, §10.3);
-  - barrido de `Kp_z` en el SITL de la arquitectura definitiva ✅ [SITL].
-  - 🟨 Decisión: ¿comparar PI/PD en el SITL? Requiere aprobar un cambio en AUD-05.
+- 7.3 Comparación de leyes de control P/PI/PD/PID ✏:
+  - ensayos de banco de la 1.ª versión: qué mostraron y por qué no comparan las leyes (lazo no cerrado, §10.3), breve;
+  - por qué la P sobre una planta integradora: argumento teórico;
+  - modelo identificado del SITL (retardo + 1.er orden, d + τ ≈ 0,65 s) y ajuste con criterio común ✅ [CALC];
+  - comparación en el SITL en lazo cerrado: 8 vuelos, 4 con viento y 2 realistas ✅ [SITL] (AUDITORIA_05 §5.10);
+  - elección de la P y límites del ensayo;
+  - 🟨 contraste con el retardo real medido en el laboratorio (§5.11).
 - 7.4 Offline ✅
 - 7.5 Comunicaciones ✅
 - 7.6 SITL en lazo cerrado ✅
 - 7.7 Inyección de fallos ✅
 - 7.8 Banco con el dron real ✅
-- 7.9 Puesta a punto (Fase 5) ✅
+- 7.9 Puesta a punto (Fase 5) ✅, incluido lo aprendido en el SITL de 5.10 que afecta al vuelo:
+  - ruido de la velocidad visual y `VISO_VEL_M_NSE` 🟨 (decisión tras 5.5/5.7);
+  - campo de visión vertical y reglas de entrada en GUIDED [SITL].
 - 7.10 🟨 Laboratorio (5.5, 5.7a, 5.7, 5.8)
 - 7.11 Qué está demostrado y qué no ➕
 
@@ -504,7 +520,10 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 - código.
 
 ### 10.5 Pendiente
-- Aprobación del índice v2.
+- Siguiente bloque: **sección 1 (Introducción)**, en la rama `Seccion1-Mem` (desde `seleccion_controlador`). La autora pasa en cada momento la parte que quiere trabajar.
+- `memoria/TFG 1 VERSION.docx` es la versión entregada: la autora no la modifica; el texto nuevo se redacta aparte.
+- Decidir con la autora cuánto detalle de 5.10 va en el cuerpo (7.3) y cuánto en anexos: tablas completas, intentos descartados, modelo.
+- Laboratorio (🟨): 5.5 (incluye §5.11), 5.7a, 5.7 y 5.8; después, cerrar el resumen, 7.10, 7.11 y 9.
 - ~~Añadir `memoria/` a `.gitignore`~~: hecho el 10/12 (contiene fotos y la revisión de los tutores; repositorio privado, pero se mantiene la regla de no subir fotos).
 - Normativa o plantilla de la EII, si existe.
 
@@ -535,4 +554,28 @@ Reglas:
 - Respuestas en español, breves y prácticas. Explícame las decisiones técnicas con claridad.
 
 Evidencias que debe dejar cada tarea: archivo .param tras cada cambio, CSV/.BIN/vídeo identificados por fecha y nombre (guardados fuera del repositorio), y una entrada en AUDITORIA_05 con la etiqueta de procedencia, el resultado y la conclusión.
+```
+
+## Anexo — Prompt para el chat de la memoria (10/12/2026)
+```
+Hola. Continúo mi TFG (Grado en Ingeniería en Electrónica Industrial y Automática, UVa): dron F450 + Pixhawk 2.4.8 (ArduCopter 4.5.7) que, en interior, se aproxima a un marcador ArUco y se detiene a 80 cm, con la visión procesada en un PC (percepcion.py + AUD-05) que publica la pose al EKF y manda consignas de velocidad en GUIDED. El repositorio es la carpeta abierta en VS Code.
+
+En este chat trabajamos la MEMORIA del TFG, no el código ni los vuelos.
+
+Antes de nada:
+1. Lee 00_TRANSICION_CHAT.md: las dos actualizaciones del 10/12 al principio y la §10 completa (forma de trabajar, cronología, fuentes, cautelas de los ensayos P/PI/PID de la 1.ª versión e índice v2). Contrasta con los archivos; si algo no coincide, mandan los archivos y me avisas.
+2. Para la comparación de leyes de control, la fuente es AUDITORIA_05_CONFIGURACION_VUELO.md §5.10 (resultados del bloque 1, del bloque B con viento, del bloque 2 realista y el cierre). Léela cuando llegues a esa sección, no antes.
+3. Ten a mano memoria/TFG 1 VERSION.docx (la versión entregada; puedes extraer el texto con Python, no lo modifiques) y memoria/TRAS REVISION CON LOS TUTORES.md. Lee de ellos solo lo que pida la parte que estemos trabajando.
+4. El índice de la §10.4 es la base de trabajo: no lo vuelvas a presentar. Si al trabajar una parte crees que hay que cambiarlo, propónmelo.
+5. Empezamos por la sección 1 (Introducción). Yo te iré pasando cada parte que quiero trabajar; para cada una, dime qué críticas de los tutores le afectan y propón el texto.
+6. Git: los cambios pendientes de 00_TRANSICION_CHAT.md se suben en una rama nueva, Seccion1-Mem, creada desde seleccion_controlador. Créala cuando te lo pida.
+
+Reglas:
+- Rigor máximo: nada que no esté 100 % comprobado; cada dato con su fuente y su etiqueta ([OBS], [SITL], [SINT], [CALC], [COD], [DEC], [PROP], [HIP]). No atribuyas al dron real resultados de SITL ni de banco. Sin exageraciones («zero lag», «latencia nula», «demuestra la viabilidad»…). Señala también los límites de cada resultado: es un trabajo crítico.
+- Lo pendiente del laboratorio márcalo 🟨 para que yo lo resalte en el Word.
+- Me propones el texto en el chat; yo lo paso al Word. NUNCA generes ni modifiques el .docx.
+- Trabajamos sección a sección. Si necesitas algo de MEJORANDO TFG, de los chats de ChatGPT (Escritorio\CHATS CHATGPT) o de 10. Anexos, búscalo de forma concreta o pídemelo; no leas documentos enteros sin necesidad.
+- Cuenta lo que no funcionó sin darle demasiado peso, pero sin suprimir información útil. No menciones la etapa del código de ~6000 líneas.
+- No modifiques archivos del repositorio salvo 00_TRANSICION_CHAT.md §10 (estado de la memoria), y solo con mi aprobación. Commits y push solo cuando yo lo pida.
+- Español, claro y breve. Explícame las decisiones.
 ```
