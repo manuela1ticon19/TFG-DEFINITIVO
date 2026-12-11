@@ -386,7 +386,7 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 3. **Paso al procesamiento fuera del dron:** después le dieron todos los componentes y vio que otras opciones eran mejores (calidad de imagen, tiempos de respuesta). Hay que decidir el nivel de detalle con datos de la 1.ª versión.
 4. **Primera versión propia de la memoria** (`memoria/TFG 1 VERSION.docx`, fechada en septiembre de 2026):
    - control fuera del dron con P + Kalman;
-   - ensayos de banco P/PI/PID;
+   - la P se eligió con una **simulación** del lazo (`verificacion_mejor_p.py`, Ilustración 5.2). **Corrección 11/12:** los ensayos de banco P/PI/PID con `.bin` (Reg3/4/5) **no son de la 1.ª versión**: no se citan en ella ni están en `TFG\10. Anexos - 1a ENTREGA`; los `.bin` tienen fecha del 16/10/2026 → son de después de la revisión (MEJORANDO TFG). **Confirmado por la autora (11/12)**: Reg3/4/5 creados el 20/10/2026;
    - el vuelo final choca en ALT_HOLD antes de llegar a GUIDED.
 5. **Revisión de los tutores** (`memoria/TRAS REVISION CON LOS TUTORES.md`).
 6. **MEJORANDO TFG, con Gemini Pro:** documento de ~408 págs. con pruebas y análisis, del que salió un código.
@@ -402,14 +402,16 @@ RunCam Nano 2 ─► TBS Unify 5,8 GHz ─► receptor Skydroid (USB-C, UVC) ─
 |---|---|---|
 | Primera versión | `memoria/TFG 1 VERSION.docx`; PDF en `Escritorio\TRABAJO DE FIN DE GRADO 71170301K\` | Estructura y texto que se conserva |
 | Revisión de los tutores | `memoria/TRAS REVISION CON LOS TUTORES.md` (correo de Jaime Duque, entregas 1–6 y comentarios del Word) | **Cada crítica debe quedar respondida** |
-| Comparación P/PI/PID (Gemini) | `memoria/Comparación Global de Ensayos TFG Controladores Gemini.md`. Conclusiones: entregable 5, línea ~2006 | Ensayos de banco de la 1.ª versión |
-| Evidencias de la 1.ª versión | `Escritorio\TRABAJO DE FIN DE GRADO 71170301K\10. Anexos\` (84 archivos) | `Reg3/4/5_*` (`.bin`, `.txt`, `.png`), `Comparativa_LazoCerrado_P_PI_PID.py`/`.png`, `verificacion_sistematica.py`, `simulacion_sitl_avanzada*.py`, `tfg_dron_final*.py`, vídeos de FASE 2 y 3 |
-| Vídeos de la 1.ª versión | Misma carpeta: `Controlador P .mp4`, `Grabación CON FALLO 2026-10-04…`, `Grabación SIN FALLO 2026-10-05…` | Verlos con la autora antes de citarlos |
+| Comparación P/PI/PID (Gemini) | `memoria/Comparación Global de Ensayos TFG Controladores Gemini.md`. Conclusiones: entregable 5, línea ~2006 | Ensayos de banco **posteriores a la revisión** (Reg3/4/5, octubre de 2026), no de la 1.ª versión |
+| Material de después de la revisión (MEJORANDO TFG, octubre de 2026), **no de la 1.ª entrega** | `Escritorio\TRABAJO DE FIN DE GRADO 71170301K\10. Anexos\` (84 archivos) | `Reg3/4/5_*` (`.bin`, `.txt`, `.png`), `Comparativa_LazoCerrado_P_PI_PID.py`/`.png`, `verificacion_sistematica.py`, `simulacion_sitl_avanzada*.py`, `tfg_dron_final*.py`, vídeos de FASE 2 y 3 |
+| Anexos de la 1.ª entrega (lo que se entregó) | `Desktop\TFG\10. Anexos - 1a ENTREGA\` (19 archivos: `tfg_dron_final.py`, `vision_pnp.py`, `primero.py`, `segundo.py`, registros dry-run y vuelo, `Grabacion_DryRun.mp4`, `Grabacion_Pruebafinal.mp4`, Excel del análisis dry-run y del cronograma) | Qué se entregó realmente. Sin evidencia de los 2–5 FPS de la Raspberry Pi |
+| Vídeos de después de la revisión | Misma carpeta: `Controlador P .mp4`, `Grabación CON FALLO 2026-10-04…`, `Grabación SIN FALLO 2026-10-05…` | Verlos con la autora antes de citarlos |
 | MEJORANDO TFG (~408 págs.) | Fuera del repositorio; resumen en `antecedentes/` y en el documento maestro §7 ter | Pedir a la autora la parte concreta que haga falta |
 | Etapa actual | `AUDITORIA_00`–`05`, código, pruebas, `resultados/` (privado), vídeos en `PRUEBAS CON CLAUDE!` | Fuente principal de resultados |
+| TFG predecesor (TFG-I-3341, Álex Diez Pajón, marzo 2025; tutor J. Duque Domingo) | `Desktop\TFG\TFG-I-3341.pdf` (texto extraíble con `pdftotext` de Git Bash; no hay Python en Windows) | Sección 1.2. Citar sus límites con las palabras de su autor (§4.4, §4.5, §5.2, cap. 7) |
 | Comparación de leyes en el SITL (10/12) | `AUDITORIA_05` §5.10 (tablas vídeo → CSV → `.BIN`, resultados, conclusiones y límites); `herramientas/f5_leyes_control.py` (leyes, modelo, ajuste y análisis); CSV `resultados/fase5/leyes_*.csv`; vídeos «Fase 5 - 5.10 - …» | Sección 7.3. Todo [SITL] o [CALC]: no atribuir al dron real |
 
-**Cautela clave de los ensayos P/PI/PID de la 1.ª versión** (comparación de Gemini, entregable 5, por verificar contra los `.bin` antes de redactar):
+**Cautela clave de los ensayos P/PI/PID de banco (posteriores a la 1.ª versión, octubre de 2026)** (comparación de Gemini, entregable 5). **Verificado el 11/12 [OBS]** en los 5 `.bin` de `10. Anexos` (Reg3 P/PI/PID, Reg4 A0, Reg5 A90 CORREGIDO), con `pymavlink` de WSL Ubuntu-24.04 (`~/venvs/sitl03`): `FLTMODE6` = 5, «Mode change to LOITER failed: requires position» en todos y único modo registrado 0 (STABILIZE). El resto de la lista sigue sin verificar:
 - En los 5 ensayos la Pixhawk estuvo **siempre en STABILIZE**. El cambio de modo apuntaba a LOITER (`FLTMODE6` = 5) y se rechazó por falta de GPS. Por tanto, **la placa ignoró las órdenes de Python**: los ensayos **no comparan el comportamiento de P, PI y PID en lazo cerrado**.
 - Sí muestran:
   - los subsistemas en banco;
@@ -488,10 +490,10 @@ No se vuelve a presentar entero. Se ajusta solo cuando, al trabajar una sección
 - 6.7 Pruebas automatizadas ✅ [SINT]
 
 **7. Validación experimental y resultados**
-- 7.1 Metodología y niveles de evidencia.
-- 7.2 Ensayos de la 1.ª versión y diagnóstico ✏: banco y vuelo; qué demostraron y qué no; tabla «problema → causa → cambio → dónde se verifica».
+- 7.1 Plan de pruebas y criterios [renombrado 11/12: los niveles de evidencia se definen en 1.5, Tabla 1.2]: material, montaje y criterio de éxito de cada ensayo.
+- 7.2 1.ª versión, revisión y diagnóstico ✏ [índice actualizado 11/12]: **muy resumido** (lo que no sirvió ya se cuenta en 1.3; no hacer pesado el documento). La 1.ª versión (simulación P/PI/PID, ensayo en banco sin hélices o *dry-run*, vuelo con choque en ALT_HOLD) y los ensayos de banco de octubre de 2026 (LOITER/STABILIZE). Tabla breve «problema → causa → cambio → dónde se verifica». El detalle se revisa al llegar a esta sección.
 - 7.3 Comparación de leyes de control P/PI/PD/PID ✏:
-  - ensayos de banco de la 1.ª versión: qué mostraron y por qué no comparan las leyes (lazo no cerrado, §10.3), breve;
+  - ensayos de banco **tras la revisión** (octubre de 2026): por qué no comparan las leyes (lazo no cerrado, §10.3), en una o dos frases;
   - por qué la P sobre una planta integradora: argumento teórico;
   - modelo identificado del SITL (retardo + 1.er orden, d + τ ≈ 0,65 s) y ajuste con criterio común ✅ [CALC];
   - comparación en el SITL en lazo cerrado: 8 vuelos, 4 con viento y 2 realistas ✅ [SITL] (AUDITORIA_05 §5.10);
@@ -526,6 +528,56 @@ No se vuelve a presentar entero. Se ajusta solo cuando, al trabajar una sección
 - Laboratorio (🟨): 5.5 (incluye §5.11), 5.7a, 5.7 y 5.8; después, cerrar el resumen, 7.10, 7.11 y 9.
 - ~~Añadir `memoria/` a `.gitignore`~~: hecho el 10/12 (contiene fotos y la revisión de los tutores; repositorio privado, pero se mantiene la regla de no subir fotos).
 - Normativa o plantilla de la EII, si existe.
+
+### 10.6 Registro de la redacción (decisiones y correcciones por sección)
+Lo acordado con la autora en cada sección. El texto definitivo está en su Word; aquí queda el porqué, para los chats siguientes.
+
+**Convenciones de la memoria [DEC 11/12]:**
+- Nombre del grado: «Grado en Ingeniería **en** Electrónica Industrial y Automática».
+- El título registrado no se cambia (los tutores dijeron que se deje tal cual en la 2.ª convocatoria). La distancia con «y estable» se resuelve en el resumen y en 1.4.
+- Figuras: «Ilustración X.Y»; pies cortos, de **una línea** (van al índice de ilustraciones). La fuente va en una línea aparte con estilo normal, fuera del pie. Toda imagen ajena lleva fuente; las propias, «Elaboración propia» si se quiere uniformidad. Evitar imágenes de blogs o ResearchGate (derechos); Wikimedia Commons con licencia y autor sí.
+- **Sin notas al pie**: las aclaraciones van en el texto o en la sección donde hacen falta.
+- Ecuaciones numeradas (1.1, 1.2…); los cálculos de ejemplo van en línea centrada sin número.
+- «Giroscopio» (no «giróscopo»), igual en toda la memoria.
+- Bibliografía al final de la memoria (no por capítulos).
+
+**Resumen / Abstract (provisional, 11/12):** 2 párrafos, cabe en ~1 página. Parte de la frase de la 1.ª versión, corregida: «lazo exterior fuera del dron», «realice de forma autónoma una maniobra», «validación por niveles». Sin cifras. Se quitan «latencia nula», «demuestran la viabilidad», «severas limitaciones», «rediseño profundo» y el Kalman contra vibraciones. Última frase: lo validado son subsistemas e integración, «pero todavía no el vuelo autónomo» 🟨 → tras el laboratorio se **sustituye** esa frase (no se añade un párrafo).
+
+**Introducción del capítulo 1 (11/12):** se mantiene la motivación personal. Disciplinas: robótica, visión artificial, simulación de sistemas y control automático (todas con asignatura cursada; la robótica aérea no se cursó). La última frase anuncia 1.1–1.5 y que cada objetivo tendrá un criterio comprobable.
+
+**1.1 Contexto y motivación (11/12).** Correcciones a la 1.ª versión:
+- GPS: **trilateración**, no triangulación; se explican en el texto los 4 satélites y el multitrayecto (la señal rebotada recorre más camino, la distancia se sobrestima). Ilustración 1.1 (trilateración, puntos A/B).
+- Sin GPS se pierde **mantener la posición**, no la estabilización de actitud (TFG-I-3341 §4.4).
+- Deriva: lo que crece con t² es el error del **sesgo**, ec. 1.2 *e* = ½·*b*·*t*² (sale de la 1.1 con *a* = *b* constante desde el reposo). Ejemplo [CALC]: 0,1° de error de inclinación → *b* = 9,81·sin 0,1° ≈ 0,017 m/s² → *e*(10 s) ≈ 0,85 m. No se atribuye como causa de lo medido en banco.
+- Dato propio [OBS]: deriva del EKF en banco, dron quieto y marcador tapado, 22–71 cm a 10 s (AUDITORIA_04, B4 2.º intento). **La sección 7.8 debe recogerlo** (cota inferior del vuelo).
+- Perturbaciones aerodinámicas en tono sobrio, remitiendo al ensayo de la 1.ª versión (**la sección 7.2 debe recogerlo**).
+- Cierre: la visión con ArUco, con sus límites; el trabajo «estudia si…» (pregunta, no logro). **La sección 2.2 debe comparar flujo óptico y SLAM visual** (se remite a ella).
+- Eje Z: en 1.1 es la vertical; en la cámara (cap. 5) es la profundidad → **avisarlo en el capítulo 5**.
+- Pendiente: referencias de GPS e inercial (propuestas: Kaplan y Hegarty; Groves; comprobar acceso) y de efecto suelo/pared.
+
+**1.2 Punto de partida: el TFG predecesor (11/12).** Comprobado contra el PDF del TFG-I-3341:
+- Kit HAWK'S WORK F450: chasis, motores, ESC, Pixhawk 2.4.8 con GPS M8N, emisora RC, batería LiPo, módulo de potencia y zumbador. Comprados aparte: FPV (RunCam Nano 2 + TBS Unify Pro 5,8 GHz), telemetría Holybro SiK y adaptador XT60-JST (§3.1). El PDF no dice «DJI»: escribir «chasis F450».
+- Software: Python + MAVLink/DroneKit con interfaz, probado en SITL; con el dron real solo conexión, armado, desarmado y cambio de modo, **sin despegar** (§5.2). Programa OpenCV + YOLOv8 (personas → BRAKE) (§5.3).
+- Límites, según su autor: sin licencia, pruebas en interior; sin GPS no se activan Guided/Loiter/PosHold/Auto (§5.2); en STABILIZE no mantiene la posición, «no implica un mal funcionamiento» (§4.4); la cámara **no se montó** por falta de soporte (§4.5); faltaron vuelos reales; propone una Raspberry Pi a bordo (cap. 7).
+- ❌ Corregido de la 1.ª versión: «el chasis carecía de aislamiento/amortiguación» → la Pixhawk iba sobre su soporte amortiguador (§4.2); lo que faltaba era el soporte de la cámara, que hizo la autora (va en 4.5). Se quitan «severas», «rediseño profundo» y el párrafo de vibraciones.
+- «Acercar el dron a ventanas para tener GPS»: **no está en el PDF**; se lo indicó el tutor a la autora → citar como comunicación personal.
+- Jaime Duque fue tutor también del TFG-I-3341: tono factual con el trabajo anterior; sin valoraciones de la autora sobre él.
+- Según la autora, el planteamiento de los tutores para ambos TFG era el **vuelo estable en interior**; el TFG-I-3341 acabó con otro título y sus objetivos escritos (§1.3) no lo recogen (componentes, montaje, vídeo, control desde el ordenador, procesado de vídeo, respuestas automáticas; §5.2 atribuye el interior a la falta de licencia). En la memoria: no atribuir ese objetivo al TFG-I-3341; si se menciona, como «línea propuesta por los tutores» (comunicación personal). En 1.2 no se menciona la licencia: solo «sus pruebas con el dron real se hicieron en interior».
+- Ilustración 1.2: foto propia del dron recibido, vista superior, recortada («Plataforma heredada del TFG-I-3341»). Se ve la telemetría «433 MHz 100 mW» y **sin cámara montada** (coincide con §4.5 del TFG-I-3341).
+- **Contraste para 1.3 o 7.11:** el TFG-I-3341 da por hecho que GUIDED es imposible sin GPS; en este trabajo la placa **acepta GUIDED armada sin GPS**, con la visión como fuente de posición del EKF (`EK3_SRC1_POSXY` = 6) [OBS, AUDITORIA_05 §5.4c, banco, sin hélices].
+
+**1.3 Evolución del proyecto (11/12, 2.ª propuesta):** se mantiene (responde a la crítica de la línea 15: cerrar el método científico), en prosa y sin enumeraciones con punto y coma. Tres bloques con cabecera en negrita: Raspberry Pi (mar–abr 2026) → 1.ª versión (may–ago 2026, entrega 4/9) → «Revisión y versión definitiva» (sep–dic 2026, a confirmar). MEJORANDO TFG, los chats de ChatGPT y la etapa con Claude van dentro de «versión definitiva», sin apartados propios. Se nombra a los tutores («La revisión de esta primera versión por los tutores puso de manifiesto…»), sin pasiva. El hallazgo de LOITER salió en MEJORANDO TFG (Gemini), no en las auditorías; el texto dice «a raíz de la revisión se volvieron a analizar los ensayos», sin atribuirlo a una etapa. «Se *ensayaron* P/PI/PID… no llegaron a cerrar el lazo» (verificado en los `.bin`). Sin la cifra de 2–5 FPS («no procesaba suficientes fotogramas por segundo»): no hay evidencia en los anexos. **Corrección (11/12):** en la 1.ª versión, la P se justificó con una simulación (no con ensayos de banco); los ensayos de banco P/PI/PID (Reg3) y los de P (Reg4/5) son de **después** de la revisión y fueron los que revelaron LOITER/STABILIZE. No hay `.bin` del vuelo de la 1.ª versión: no se afirma qué `FLTMODE6` tenía entonces. Ubuntu/WSL no va en 1.3: va en 7.6 y en el anexo «Reproducción del SITL». Ilustración 1.3 = esquema de 4 bloques, hecho por la autora. Pendiente de la autora: confirmar sep–dic; si declara el uso de IA (Gemini, ChatGPT, Claude) y dónde (1.3 o 1.5).
+
+**1.4 Objetivos (11/12):** responde a las líneas 7 y 11 del correo. Objetivo general: aproximarse de forma autónoma al ArUco y mantenerse a 80 cm, en interior sin GPS; «vuelo estable» del título se entiende así; la actitud y la altura las mantienen los lazos internos de la Pixhawk, y el sistema aporta la referencia de posición y gobierna la distancia. Objetivos redactados como objetivos (la historia va en 1.3). Tabla 1.1 «Objetivos específicos y criterios de cumplimiento» (O1 plataforma; O2 procesamiento fuera del dron y comunicaciones; O3 percepción; O4 integración con el EKF; O5 control y seguridad; O6 validación en vuelo 🟨), con criterio y sección. **O1–O5 sin cifras** (fijarlas ahora, con los resultados conocidos, sería ajustar el listón; los valores van en los resultados). **O6 = 80 ± 10 cm en un tramo GUIDED de hasta 20 s** (AUDITORIA_05 §5.0 l. 71; PREPARACION l. 291, 305); el «aborto limpio» cuenta como prueba terminada, **no** como objetivo cumplido. Fuera: «sin retardo», «garantizando», «exhaustivo», Kalman «unidimensional» (es cinemático, `FiltroKalmanCinematico`). El capítulo 9 evalúa cada O de la Tabla 1.1.
+
+**1.5 Metodología y estructura (11/12):** responde a la línea 15 (método científico) y a la regla de no mezclar simulación y realidad. Tabla 1.2 «Niveles de validación» (offline → pruebas con datos sintéticos → SITL → banco con el dron real sin hélices → laboratorio 🟨), con «qué permite comprobar» y «qué no puede demostrar». **Las etiquetas internas ([OBS], [SITL]…) no van en la memoria**: en las tablas de resultados del cap. 7, columna «Nivel»; en el texto, «en simulación», «en banco». En la fila del SITL no se dice cómo se simula la visión (comprobarlo en 7.6). Estructura: capítulos 2–9 según el índice, Capítulo 10 Referencias (estilo IEEE, como en la 1.ª versión) y anexos. **El repositorio se entrega en formato digital** (confirmado por la autora). **Uso de IA: se decide al final**, al revisar formato. Índice: 7.1 renombrado a «Plan de pruebas y criterios», porque los niveles ya se definen en 1.5.
+
+**Abiertas:**
+- Confirmar la ley P: AUDITORIA_05 §5.10 la deja como «DEC propuesta, a confirmar por la autora» (afecta a 7.3; el resumen ya no depende de ello).
+- Fotos del dron: una del estado inicial en 1.2 y la del montaje final en 4.5.
+- **Declarar o no el uso de IA** (Gemini, ChatGPT, Claude) y dónde (1.3 o 1.5): lo decide la autora **al final, al revisar formato y tabulaciones**. Comprobar si la EII tiene norma.
+- Confirmar las fechas de «Revisión y versión definitiva» en 1.3 (propuesto: septiembre–diciembre de 2026).
+- Índice §10.4, 7.2 y 7.3: **actualizado [DEC 11/12]**. Criterio de la autora: lo que no sirvió, muy resumido; el documento no debe hacerse pesado. Detalle a revisar al llegar a esas secciones.
 
 ---
 
